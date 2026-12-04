@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.45.2
+
 - The compiler could crash while lexing ("memory access at 0x...800000 in lex, called from parse_string_token"): for each bracket or operator it read the two bytes after it unchecked, and a string interpolation's expression is lexed as a string of its own, so `"{f(x)}"` read a byte past that string's terminating 0. That crashed only when the string's block ended the allocator's 8 MB chunk, which depends on all that was compiled before (Aegean Skies hit it on one branch, on GitHub's runners). The lexer now reads no byte past the source's end, in strings and character codes too. Compile time +0.15% at most.
 
 ## 0.45.1
