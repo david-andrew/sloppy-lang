@@ -626,11 +626,11 @@ lx_string = (raw: bool):
     depth = 0
     esc_q = false                   # (a \" inside {...}: quoted as outside it, which is not needed there)
     loop true:
-        c = p[i]
         if i >= lx_n:
             if depth > 0 and esc_q: lx_err(s, "unterminated string: inside {{...}} quotes are written plainly, with no backslash: \"{{env(\"X\") ?? \"-\"}}\"; for a brace in the text, write {{{{ and }}}} (JSON is plainest in a raw string, where braces and quotes are as written: r'{{\"a\": 1}}')")
             if depth > 0: lx_err(s, "unterminated string: a `{{` in it starts an interpolation that does not end (for a brace in the text, write {{{{ or }}}})")
             lx_err(s, "this text has no closing quote: it starts here, and a `\"` ends it")
+        c = p[i]
         if depth == 0:
             if c == '\\' and not raw:
                 i += 2
@@ -644,7 +644,7 @@ lx_string = (raw: bool):
                     continue
                 # ('{', a brace alone: there is nothing for it to interpolate; "{"a" if c...}" is
                 # text inside an interpolation)
-                nc = p[i + 2]
+                nc: u8 = if i + 2 < lx_n: p[i + 2] else: 0
                 if not triple and p[i + 1] == q and i == start and not is_ident_char(nc) and nc != '"' and nc != '\'':
                     i += 1
                     continue
@@ -680,15 +680,17 @@ lx_string = (raw: bool):
     if triple: lx_i = i + 3
     else: lx_i = i + 1
 
+# (a byte of the source, or 0 past its end)
+lx_at = (i: int) -> u8: if i < lx_n: lx_p[i] else: 0
+
 lx_char = ():
     global lx_i
-    p = lx_p
     s = lx_i
     i = s + 2
     v = 0
-    if p[i] == '\\':
+    if lx_at(i) == '\\':
         i += 1
-        c = p[i]
+        c = lx_at(i)
         i += 1
         if c == 'n': v = 10
         else if c == 't': v = 9
@@ -699,14 +701,14 @@ lx_char = ():
         else if c == '"': v = 34
         else if c == 'e': v = 27
         else if c == 'x':
-            h = hexval(p[i])
-            l = hexval(p[i + 1])
+            h = hexval(lx_at(i))
+            l = hexval(lx_at(i + 1))
             if h < 0 or l < 0: lx_err(i, "bad \\x escape")
             v = h * 16 + l
             i += 2
         else: lx_err(i - 1, "unknown escape sequence")
     else:
-        b = int(p[i])
+        b = int(lx_at(i))
         if b < 0x80:
             v = b
             i += 1
@@ -717,9 +719,9 @@ lx_char = ():
             v = b & (0x3f >> n)
             i += 1
             loop k in [0..n):
-                v = (v << 6) | (int(p[i]) & 0x3f)
+                v = (v << 6) | (int(lx_at(i)) & 0x3f)
                 i += 1
-    if p[i] != '\'': lx_err(s, "a character code, c'a', holds one character (text is in quotes alone: 'ab', \"ab\")")
+    if lx_at(i) != '\'': lx_err(s, "a character code, c'a', holds one character (text is in quotes alone: 'ab', \"ab\")")
     lx_i = i + 1
     lx_emit(.int_lit, s, lx_i - s)
     lx_toks[lx_toks.len() - 1].ival = v
@@ -809,8 +811,15 @@ lex = (file: int, src: str, from: int = 0, to: int = -1) -> Token[]:
         if c == '\'':
             lx_string(false)
             continue
-        c1 = p[lx_i + 1]
-        c2 = p[lx_i + 2]
+        # (the next two bytes, or 0 past the end: the source's 0 after its text is the only byte
+        # there to read, and a string interpolation's expression is a string of its own, whose
+        # block may end the allocator's chunk: "{f(x)}" read past it and crashed)
+        c1: u8 = 0
+        c2: u8 = 0
+        if lx_i + 2 < lx_n:
+            c1 = p[lx_i + 1]
+            c2 = p[lx_i + 2]
+        else if lx_i + 1 < lx_n: c1 = p[lx_i + 1]
         k = Tok.eof
         n = 1
         match c:
