@@ -1,0 +1,1883 @@
+# FILE DROP - peer-to-peer file sharing straight between browsers and computers, with no server
+# in between and no size limit. Open the page to get a shareable room link (or open someone else's
+# link to join them); drop files into the folder and they appear for everyone in the room, with
+# progress, speed, pause/resume, integrity checks and optional automatic download.
+#
+# Uses the same matchmaking rooms (lib/invite.jo, tools/rendezvous.jo) and WebRTC data channels
+# as Aces and Sky Barons: the server only exchanges connection codes, never file data. Two or more
+# people can share a room at once. On the web, dropped files are streamed in small slices off disk
+# and received straight into the browser's origin-private file system (OPFS), so multi-gigabyte
+# files transfer without loading into memory. Native builds stream straight to and from disk too.
+#
+# Environment variables (testing / native):
+#   SLOPPY_SERVER=ws://...   use another matchmaking server ("none": invite codes only)
+#   ROOM=CODE                join a room at startup
+#   DROP_SAVE_DIR=path       directory for downloaded files natively (default: ~/Downloads)
+#   DROP_AUTO_DOWNLOAD=0     start with automatic download unchecked
+#   DROP_LOG=1               print transfer events to stdout
+
+build:
+    name = "File Drop"
+    js = "web_io.js"
+
+import net
+import invite
+import layout as ui
+
+const WEB_PAGE = "https://sloppy-lang.org/examples/drop/"
+const MATCH_SERVER = "wss://matchmaking.sloppy-lang.org"
+
+# Wire protocol message tags (over reliable, ordered WebRTC data channels)
+const MSG_HELLO = 1
+const MSG_WELCOME = 2
+const MSG_PEERS = 3
+const MSG_FILE_ADD = 4
+const MSG_FILE_REMOVE = 5
+const MSG_GET = 6
+const MSG_DATA = 7
+const MSG_EOF = 8
+const MSG_CANCEL = 9
+const MSG_ERR = 10
+const MSG_HAVE = 11
+const MSG_PING = 12
+const MSG_PONG = 13
+
+# Streaming parameters: 16 KB chunks are universally safe across Chrome, Firefox, Safari and native
+# SCTP; a 4 MB receiver-paced sliding window keeps transfers fast while bounding memory to ~4 MB.
+const CHUNK_SIZE = 16384
+const WINDOW_BYTES = 4 * 1024 * 1024
+const WINDOW_REFILL = 2 * 1024 * 1024
+const PUMP_BUDGET_S = 0.012
+
+# App modes
+const MODE_HOST = 0
+const MODE_GUEST = 1
+const MODE_INVITE = 2
+
+window("File Drop", 1200, 760)
+screen_fit(.native)
+sideways_hint(false)
+run_hidden(true)
+
+# ---------------- theme ----------------
+
+hud_style.accent = rgb(0.32, 0.72, 1.0)
+hud_style.selection = rgba(0.32, 0.72, 1.0, 0.35)
+hud_style.panel = rgba(0.08, 0.10, 0.14, 0.94)
+hud_style.button = rgb(0.15, 0.18, 0.25)
+hud_style.hover = rgb(0.21, 0.26, 0.35)
+hud_style.pressed = rgb(0.11, 0.14, 0.20)
+hud_style.border = rgba(1, 1, 1, 0.14)
+hud_style.panel_edge = rgba(1, 1, 1, 0.09)
+hud_style.radius = 7.0
+hud_style.panel_radius = 12.0
+hud_style.text_size = 17.0
+
+const COL_BG_TOP = rgb(0.06, 0.075, 0.11)
+const COL_BG_BOT = rgb(0.035, 0.045, 0.065)
+const COL_GREEN = rgb(0.26, 0.84, 0.56)
+const COL_AMBER = rgb(0.98, 0.76, 0.28)
+const COL_RED = rgb(0.95, 0.42, 0.44)
+const COL_CYAN = rgb(0.34, 0.76, 1.0)
+const COL_PURPLE = rgb(0.70, 0.54, 1.0)
+const COL_ORANGE = rgb(0.96, 0.62, 0.30)
+
+# ---------------- web streaming I/O externs (web_io.js) ----------------
+
+when TARGET == "wasm":
+    extern io_dragging = () -> int
+    extern io_storage_mode = () -> int
+    extern io_pick_files = ()
+    extern io_poll_added = (name_out: *u8, name_cap: int, meta_out: *int) -> int
+    extern io_read_chunk = (reader_id: int, handle_id: int, offset: int, max_len: int, dst: *u8) -> int
+    extern io_read_close = (reader_id: int)
+    extern io_recv_open = (name_ptr: *u8, name_len: int, size: int) -> int
+    extern io_recv_write = (handle_id: int, offset: int, ptr: *u8, len: int) -> int
+    extern io_recv_flushed = (handle_id: int) -> int
+    extern io_recv_finish = (handle_id: int)
+    extern io_recv_ready = (handle_id: int) -> int
+    extern io_recv_error = (handle_id: int, out: *u8, cap: int) -> int
+    extern io_download = (handle_id: int, name_ptr: *u8, name_len: int) -> int
+    extern io_free = (handle_id: int)
+
+# ---------------- streaming CRC32 (IEEE 802.3) ----------------
+
+crc_table: u32[]
+
+init_crc = ():
+    global crc_table
+    if crc_table.len() == 256: return
+    loop i in [0..256):
+        c = u32(i)
+        loop _ in [0..8):
+            if (c & u32(1)) != u32(0): c = u32(0xEDB88320) xor (c >> u32(1))
+            else: c = c >> u32(1)
+        crc_table.push(c)
+
+crc_init = () -> u32: u32(0xFFFFFFFF)
+crc_finish = (c: u32) -> u32: c xor u32(0xFFFFFFFF)
+
+crc_update = (c0: u32, b: u8[]) -> u32:
+    c = c0
+    loop x in b:
+        c = crc_table[int((c xor u32(x)) & u32(0xFF))] xor (c >> u32(8))
+    c
+
+init_crc()
+
+# ---------------- data structures ----------------
+
+enum FileState: local, remote, downloading, finalizing, paused, done, failed
+enum FileKind: generic, image, video, audio, doc, code, archive
+
+struct PeerInfo:
+    id: int
+    net_peer = -1
+    name = ""
+    last_heard = 0.0
+    last_ping = 0.0
+
+struct SharedFile:
+    id: str
+    name: str
+    size: int
+    owner_id: int
+    owner_name: str
+    mine: bool
+    announced = true
+    state: FileState = .remote
+    handle = -1                 # web_io.js handle id
+    local_path = ""             # native disk path (complete)
+    part_path = ""              # native temp .part path while receiving
+    recv_file: File? = none     # native open File while receiving
+    sources: int[]              # Host only: peer_ids holding a complete copy (0 = Host)
+    req_id = 0
+    recv_bytes = 0
+    flushed_bytes = 0
+    requested_bytes = 0
+    range_start = 0
+    crc = u32(0xFFFFFFFF)
+    eof_seen = false
+    eof_crc = u32(0)
+    auto_trigger = false
+    downloaded_once = false
+    speed_bps = 0.0
+    speed_bytes = 0
+    speed_at = 0.0
+    err_msg = ""
+
+struct OutTransfer:
+    reader_id: int
+    peer: int
+    req_id: int
+    file_id: str
+    handle = -1
+    local_path = ""
+    native_file: File? = none
+    native_pos = 0
+    size = 0
+    offset = 0
+    limit = 0
+    crc = u32(0xFFFFFFFF)
+    speed_bps = 0.0
+    speed_bytes = 0
+    speed_at = 0.0
+    eof_sent = false
+
+struct ProxyTransfer:
+    proxy_req_id: int
+    dst_peer: int
+    dst_req_id: int
+    src_peer: int
+    file_id: str
+
+# ---------------- global state ----------------
+
+app_mode = MODE_HOST
+my_id = 0
+my_name = "Host"
+host_peer = -1
+host_connected = false
+joined_code = ""
+next_peer_id = 1
+next_file_seq = 1
+next_req_id = 1
+next_reader_id = 1
+rr_cursor = 0
+
+peers: PeerInfo[]
+files: SharedFile[]
+outgoing: OutTransfer[]
+proxies: ProxyTransfer[]
+
+auto_download = (env("DROP_AUTO_DOWNLOAD") ?? "1") != "0"
+drop_log_on = (env("DROP_LOG") ?? "") == "1"
+join_bar_open = false
+join_input = ""
+copied_until = 0.0
+toast_text = ""
+toast_until = 0.0
+host_last_heard = 0.0
+host_last_ping = 0.0
+native_open_dlg = -1
+native_save_dlg = -1
+native_save_fid = ""
+read_scratch: u8[] = fill(u8(0), CHUNK_SIZE)
+
+# ---------------- helpers ----------------
+
+log_event = (s: str):
+    if drop_log_on: print(s)
+
+notify = (msg: str):
+    global toast_text, toast_until
+    toast_text = msg
+    toast_until = time() + 3.5
+
+sanitize_name = (raw: str) -> str:
+    n = file_name(trim(raw))
+    out = ""
+    loop b in n:
+        if b < 32 or b == '/' or b == '\\' or b == 0: continue
+        out += byte_str(b)
+    out = trim(out)
+    if len(out) == 0 or out == "." or out == "..": return "file"
+    if len(out) > 200: out = out[..200)
+    out
+
+file_kind = (name: str) -> FileKind:
+    ext = extension(name).lower()
+    if ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif", ".ico", ".heic"]: return .image
+    if ext in [".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv"]: return .video
+    if ext in [".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"]: return .audio
+    if ext in [".zip", ".tar", ".gz", ".xz", ".bz2", ".7z", ".rar", ".zst", ".dmg", ".iso"]: return .archive
+    if ext in [".jo", ".py", ".js", ".ts", ".c", ".h", ".cpp", ".rs", ".go", ".java", ".html", ".css", ".json", ".toml", ".yaml", ".yml", ".sh", ".sql"]: return .code
+    if ext in [".pdf", ".txt", ".md", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".rtf"]: return .doc
+    .generic
+
+kind_color = (k: FileKind) -> vec4:
+    match k:
+        .image: rgb(0.38, 0.80, 0.62)
+        .video: rgb(0.76, 0.50, 1.0)
+        .audio: rgb(0.98, 0.58, 0.36)
+        .archive: rgb(0.95, 0.76, 0.30)
+        .code: rgb(0.34, 0.76, 1.0)
+        .doc: rgb(0.56, 0.72, 0.96)
+        _: rgb(0.68, 0.73, 0.80)
+
+fmt_bytes = (n: int) -> str:
+    if n < 1024: return "{n} B"
+    f = f64(n)
+    if f < 1024.0 * 1024.0: return "{f / 1024.0:.1f} KB"
+    if f < 1024.0 * 1024.0 * 1024.0: return "{f / (1024.0 * 1024.0):.1f} MB"
+    if f < 1024.0 * 1024.0 * 1024.0 * 1024.0: return "{f / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+    "{f / (1024.0 * 1024.0 * 1024.0 * 1024.0):.2f} TB"
+
+fmt_speed = (bps: f64) -> str:
+    if bps < 1024.0: return "{bps:.0f} B/s"
+    if bps < 1024.0 * 1024.0: return "{bps / 1024.0:.0f} KB/s"
+    if bps < 1024.0 * 1024.0 * 1024.0: return "{bps / (1024.0 * 1024.0):.1f} MB/s"
+    "{bps / (1024.0 * 1024.0 * 1024.0):.2f} GB/s"
+
+fmt_eta = (sec: f64) -> str:
+    s = int(max(sec, 0.0))
+    if s < 60: return "{s}s"
+    m = s / 60
+    r = s % 60
+    if m < 60: return "{m}m {r:02}s"
+    h = m / 60
+    rm = m % 60
+    "{h}h {rm:02}m"
+
+find_file = (fid: str) -> int:
+    loop i in 0.. and f in files:
+        if f.id == fid: return i
+    -1
+
+find_peer_by_net = (np: int) -> int:
+    loop i in 0.. and p in peers:
+        if p.net_peer == np: return i
+    -1
+
+find_peer_by_id = (pid: int) -> int:
+    loop i in 0.. and p in peers:
+        if p.id == pid: return i
+    -1
+
+peer_net_for_id = (pid: int) -> int:
+    i = find_peer_by_id(pid)
+    if i < 0: -1 else: peers[i].net_peer
+
+# Maximum in-flight backlog before pausing chunk emission
+max_backlog = () -> int:
+    when TARGET == "wasm":
+        return 1024 * 1024      # 1 MB in RTCDataChannel.bufferedAmount
+    else:
+        return 96               # 96 SCTP chunks (~105 KB; native window is 128)
+
+# Native download directory (respects DROP_SAVE_DIR for testing, else ~/Downloads)
+native_save_dir = () -> str:
+    if let d = env("DROP_SAVE_DIR"):
+        if len(trim(d)) > 0:
+            make_dirs(trim(d))
+            return trim(d)
+    home = home_dir()
+    if len(home) > 0:
+        dl = join_path(home, "Downloads")
+        if is_dir(dl): return dl
+        make_dirs(dl)
+        if is_dir(dl): return dl
+    docs = documents_dir()
+    if len(docs) > 0:
+        dd = join_path(docs, "FileDrop")
+        make_dirs(dd)
+        return dd
+    "."
+
+unique_native_path = (dir: str, name: str) -> str:
+    p = join_path(dir, name)
+    if not file_exists(p) and not file_exists(p + ".part"): return p
+    stem = without_extension(name)
+    ext = extension(name)
+    k = 1
+    loop k < 10000:
+        cand = join_path(dir, "{stem} ({k}){ext}")
+        if not file_exists(cand) and not file_exists(cand + ".part"): return cand
+        k += 1
+    join_path(dir, "{stem}-{int(time() * 1000.0)}{ext}")
+
+# ---------------- binary wire encoding / decoding ----------------
+
+put_str = (b: mut u8[], s: str):
+    sb = bytes(s)
+    append_le(b, min(sb.len(), 65535), 2)
+    if sb.len() <= 65535: b.extend(sb)
+    else: b.extend(sb[..65535))
+
+get_str = (b: u8[], at: mut int) -> str?:
+    if at + 2 > b.len(): return none
+    n = get_le(b, at, 2)
+    at += 2
+    if at + n > b.len(): return none
+    s = str_from_bytes(b[at..at + n))
+    at += n
+    s
+
+send_hello = (peer: int, pid: int, name: str):
+    b: u8[] = [u8(MSG_HELLO)]
+    append_le(b, pid, 4)
+    put_str(b, name)
+    net.send(peer, b)
+
+send_welcome = (peer: int, assigned_id: int, host_name: str):
+    b: u8[] = [u8(MSG_WELCOME)]
+    append_le(b, assigned_id, 4)
+    put_str(b, host_name)
+    net.send(peer, b)
+
+broadcast_peers = ():
+    if app_mode != MODE_HOST: return
+    b: u8[] = [u8(MSG_PEERS)]
+    append_le(b, peers.len() + 1, 2)
+    append_le(b, 0, 4)
+    put_str(b, my_name)
+    loop p in peers:
+        append_le(b, p.id, 4)
+        put_str(b, p.name)
+    loop p in peers:
+        if p.net_peer >= 0: net.send(p.net_peer, b)
+
+encode_file_add = (f: SharedFile) -> u8[]:
+    b: u8[] = [u8(MSG_FILE_ADD)]
+    put_str(b, f.id)
+    append_le(b, f.owner_id, 4)
+    append_le(b, f.size, 8)
+    put_str(b, f.name)
+    put_str(b, f.owner_name)
+    b
+
+send_file_remove = (peer: int, fid: str):
+    b: u8[] = [u8(MSG_FILE_REMOVE)]
+    put_str(b, fid)
+    net.send(peer, b)
+
+send_get = (peer: int, req_id: int, fid: str, offset: int, length: int):
+    b: u8[] = [u8(MSG_GET)]
+    append_le(b, req_id, 4)
+    put_str(b, fid)
+    append_le(b, offset, 8)
+    append_le(b, length, 4)
+    net.send(peer, b)
+
+send_eof = (peer: int, req_id: int, crc_val: u32):
+    b: u8[] = [u8(MSG_EOF)]
+    append_le(b, req_id, 4)
+    append_le(b, int(crc_val), 4)
+    net.send(peer, b)
+
+send_cancel = (peer: int, req_id: int):
+    b: u8[] = [u8(MSG_CANCEL)]
+    append_le(b, req_id, 4)
+    net.send(peer, b)
+
+send_err = (peer: int, req_id: int, msg: str):
+    b: u8[] = [u8(MSG_ERR)]
+    append_le(b, req_id, 4)
+    put_str(b, msg)
+    net.send(peer, b)
+
+send_have = (peer: int, fid: str):
+    b: u8[] = [u8(MSG_HAVE)]
+    put_str(b, fid)
+    net.send(peer, b)
+
+# ---------------- file cleanup & lifecycle ----------------
+
+close_out_transfer = (i: int):
+    when TARGET == "wasm":
+        io_read_close(outgoing[i].reader_id)
+    else:
+        if outgoing[i].native_file != none:
+            outgoing[i].native_file!.close()
+            outgoing[i].native_file = none
+    outgoing.remove_at(i)
+
+cleanup_file_storage = (f: mut SharedFile):
+    when TARGET == "wasm":
+        if f.handle >= 0:
+            io_free(f.handle)
+            f.handle = -1
+    else:
+        if f.recv_file != none:
+            f.recv_file!.close()
+            f.recv_file = none
+        if len(f.part_path) > 0:
+            delete_file(f.part_path)
+            f.part_path = ""
+
+reset_session = ():
+    global host_connected, host_peer, peers, proxies
+    loop outgoing.len() > 0: close_out_transfer(outgoing.len() - 1)
+    proxies = []
+    loop p in peers:
+        if p.net_peer >= 0: net.close(p.net_peer)
+    peers = []
+    if host_peer >= 0:
+        net.close(host_peer)
+        host_peer = -1
+    host_connected = false
+    loop mut f in files: cleanup_file_storage(f)
+    files.clear()
+
+start_hosting = ():
+    global app_mode, joined_code, my_id, my_name
+    reset_session()
+    app_mode = MODE_HOST
+    my_id = 0
+    my_name = "Host"
+    joined_code = ""
+    invite.open_room(reliable = true, players = 0)
+    log_event("room:{invite.room_code()}")
+
+# ---------------- adding & removing files ----------------
+
+add_local_file = (name0: str, size: int, web_handle: int, native_path: str):
+    global next_file_seq
+    name = sanitize_name(name0)
+    fid = "{my_id}-{next_file_seq}"
+    next_file_seq += 1
+    can_send = (app_mode == MODE_HOST) or (app_mode == MODE_GUEST and host_peer >= 0 and host_connected)
+    f = SharedFile(
+        id = fid,
+        name = name,
+        size = max(size, 0),
+        owner_id = my_id,
+        owner_name = my_name,
+        mine = true,
+        announced = can_send,
+        state = .local,
+        handle = web_handle,
+        local_path = native_path,
+        sources = if app_mode == MODE_HOST: [0] else: []
+    )
+    files.push(f)
+    if can_send:
+        msg = encode_file_add(f)
+        if app_mode == MODE_HOST:
+            loop p in peers:
+                if p.net_peer >= 0: net.send(p.net_peer, msg)
+        else if host_peer >= 0 and host_connected:
+            net.send(host_peer, msg)
+    log_event("file_add:{f.id}:{f.name}:{f.size}")
+
+remove_file_by_id = (fid: str, broadcast: bool):
+    # Cancel outgoing transfers for this file
+    i = outgoing.len() - 1
+    loop i >= 0:
+        if outgoing[i].file_id == fid:
+            send_err(outgoing[i].peer, outgoing[i].req_id, "file was removed")
+            close_out_transfer(i)
+        i -= 1
+    # Cancel proxied transfers for this file
+    j = proxies.len() - 1
+    loop j >= 0:
+        if proxies[j].file_id == fid:
+            send_cancel(proxies[j].src_peer, proxies[j].proxy_req_id)
+            send_err(proxies[j].dst_peer, proxies[j].dst_req_id, "file was removed")
+            proxies.remove_at(j)
+        j -= 1
+    idx = find_file(fid)
+    if idx < 0: return
+    if files[idx].state == .downloading and files[idx].req_id > 0:
+        if app_mode == MODE_GUEST and host_peer >= 0: send_cancel(host_peer, files[idx].req_id)
+        else if app_mode == MODE_HOST:
+            sp = pick_source_net_peer(files[idx], -1)
+            if sp >= 0: send_cancel(sp, files[idx].req_id)
+    cleanup_file_storage(files[idx])
+    files.remove_at(idx)
+    if broadcast:
+        if app_mode == MODE_HOST:
+            loop p in peers:
+                if p.net_peer >= 0: send_file_remove(p.net_peer, fid)
+        else if host_peer >= 0 and host_connected:
+            send_file_remove(host_peer, fid)
+
+# ---------------- download control (receiver side) ----------------
+
+pick_source_net_peer = (f: SharedFile, exclude_peer: int) -> int:
+    if app_mode == MODE_GUEST:
+        return if host_connected and host_peer >= 0: host_peer else: -1
+    loop sid in f.sources:
+        if sid == 0: continue
+        np = peer_net_for_id(sid)
+        if np >= 0 and np != exclude_peer: return np
+    -1
+
+start_download = (idx: int, trigger_browser_dl: bool):
+    global next_req_id
+    if idx < 0 or idx >= files.len(): return
+    f = files[idx]
+    if f.state == .local or f.state == .done or f.state == .downloading or f.state == .finalizing: return
+    src = pick_source_net_peer(f, -1)
+    if src < 0:
+        files[idx].state = .failed
+        files[idx].err_msg = "sender is not connected"
+        return
+    # Resume from paused offset if we still have a valid partial file; otherwise start from 0
+    resuming = f.state == .paused and f.flushed_bytes > 0 and f.flushed_bytes < f.size and ((TARGET == "wasm" and f.handle >= 0) or (TARGET != "wasm" and f.recv_file != none))
+    if not resuming:
+        cleanup_file_storage(files[idx])
+        files[idx].recv_bytes = 0
+        files[idx].flushed_bytes = 0
+        files[idx].requested_bytes = 0
+        when TARGET == "wasm":
+            files[idx].handle = io_recv_open(data(f.name), len(f.name), f.size)
+        else:
+            dir = native_save_dir()
+            dest = unique_native_path(dir, f.name)
+            part = dest + ".part"
+            rf = create_file(part)
+            if rf == none:
+                files[idx].state = .failed
+                files[idx].err_msg = "cannot create file: {file_error()}"
+                return
+            files[idx].local_path = dest
+            files[idx].part_path = part
+            files[idx].recv_file = rf
+    start_off = if resuming: files[idx].flushed_bytes else: 0
+    req = next_req_id
+    next_req_id += 1
+    files[idx].req_id = req
+    files[idx].recv_bytes = start_off
+    files[idx].requested_bytes = start_off
+    files[idx].range_start = start_off
+    files[idx].crc = crc_init()
+    files[idx].eof_seen = false
+    files[idx].eof_crc = u32(0)
+    files[idx].auto_trigger = trigger_browser_dl
+    files[idx].speed_bps = 0.0
+    files[idx].speed_bytes = 0
+    files[idx].speed_at = time()
+    files[idx].err_msg = ""
+    files[idx].state = .downloading
+    # Request initial sliding window
+    want = min(WINDOW_BYTES, max(f.size - start_off, 0))
+    files[idx].requested_bytes = start_off + want
+    send_get(src, req, f.id, start_off, want)
+
+pause_download = (idx: int):
+    if idx < 0 or idx >= files.len(): return
+    if files[idx].state != .downloading: return
+    src = pick_source_net_peer(files[idx], -1)
+    if src >= 0 and files[idx].req_id > 0: send_cancel(src, files[idx].req_id)
+    files[idx].req_id = 0
+    files[idx].speed_bps = 0.0
+    files[idx].state = .paused
+
+trigger_save_file = (idx: int):
+    global native_save_dlg, native_save_fid
+    if idx < 0 or idx >= files.len(): return
+    f = files[idx]
+    if f.state == .remote or f.state == .paused or f.state == .failed:
+        start_download(idx, true)
+        return
+    if f.state != .done and f.state != .local: return
+    when TARGET == "wasm":
+        if f.handle >= 0:
+            io_download(f.handle, data(f.name), len(f.name))
+            files[idx].downloaded_once = true
+            notify("Downloading {f.name}")
+    else:
+        if len(f.local_path) > 0:
+            native_save_dlg = save_file_dialog(f.name, [], "Save {f.name}")
+            native_save_fid = f.id
+
+download_all_files = ():
+    started = 0
+    saved = 0
+    loop i in 0.. and f in files:
+        if f.mine: continue
+        if f.state == .remote or f.state == .paused or f.state == .failed:
+            start_download(i, true)
+            started += 1
+        else if f.state == .done:
+            when TARGET == "wasm":
+                if f.handle >= 0:
+                    io_download(f.handle, data(f.name), len(f.name))
+                    files[i].downloaded_once = true
+                    saved += 1
+            else:
+                saved += 1
+    if started > 0 and saved > 0: notify("Downloading {started} and saving {saved} files")
+    else if started > 0: notify("Downloading {started} {if started == 1: "file" else: "files"}")
+    else if saved > 0:
+        when TARGET == "wasm": notify("Saving {saved} {if saved == 1: "file" else: "files"}")
+        else: notify("All {saved} files are saved in {native_save_dir()}")
+
+# Native streaming copy (for Save As on an already-received file)
+copy_file_streaming = (src_path: str, dst_path: str) -> bool:
+    if src_path == dst_path: return true
+    rf = open_file(src_path)
+    if rf == none: return false
+    mut_rf = rf!
+    defer mut_rf.close()
+    wf = create_file(dst_path)
+    if wf == none: return false
+    mut_wf = wf!
+    defer mut_wf.close()
+    loop true:
+        chunk = read_bytes(mut_rf, 65536)
+        if chunk is FileError: return false
+        if chunk.len() == 0: break
+        if not write(mut_wf, chunk): return false
+    true
+
+# ---------------- host connection & peer management ----------------
+
+on_guest_connected = (np: int):
+    global next_peer_id
+    pid = next_peer_id
+    next_peer_id += 1
+    pname = "Peer {pid + 1}"
+    now = time()
+    peers.push(PeerInfo(id = pid, net_peer = np, name = pname, last_heard = now, last_ping = now))
+    send_welcome(np, pid, my_name)
+    broadcast_peers()
+    # Send entire current room catalog to the newly joined peer
+    loop f in files:
+        net.send(np, encode_file_add(f))
+    notify("{pname} joined the room")
+    log_event("joined:{pid}:{pname}")
+
+on_peer_left = (np: int):
+    global host_connected, host_peer
+    # Drop any outgoing transfers targeting this peer
+    i = outgoing.len() - 1
+    loop i >= 0:
+        if outgoing[i].peer == np: close_out_transfer(i)
+        i -= 1
+    if app_mode == MODE_GUEST:
+        if np == host_peer:
+            host_peer = -1
+            host_connected = false
+            loop mut f in files:
+                if f.state == .downloading:
+                    f.req_id = 0
+                    f.speed_bps = 0.0
+                    f.state = .paused
+            notify("Disconnected from room")
+            log_event("left:host")
+        return
+    # Host: find which guest left
+    pi = find_peer_by_net(np)
+    if pi < 0: return
+    pid = peers[pi].id
+    pname = peers[pi].name
+    peers.remove_at(pi)
+    # Remove from file sources; collect any downloads that can fail over to another source
+    failover: int[]
+    loop fi in [0..files.len()):
+        files[fi].sources = files[fi].sources.filter((x): x != pid)
+        if files[fi].state == .downloading and files[fi].owner_id == pid:
+            alt = pick_source_net_peer(files[fi], np)
+            files[fi].req_id = 0
+            files[fi].speed_bps = 0.0
+            files[fi].state = .paused
+            if alt >= 0: failover.push(fi)
+    loop fi in failover: start_download(fi, files[fi].auto_trigger)
+    # Handle proxies where this peer was destination or source
+    k = proxies.len() - 1
+    loop k >= 0:
+        pr = proxies[k]
+        if pr.dst_peer == np:
+            send_cancel(pr.src_peer, pr.proxy_req_id)
+            proxies.remove_at(k)
+        else if pr.src_peer == np:
+            send_err(pr.dst_peer, pr.dst_req_id, "sender disconnected")
+            proxies.remove_at(k)
+        k -= 1
+    broadcast_peers()
+    notify("{pname} left")
+    log_event("left:{pid}:{pname}")
+
+# ---------------- incoming message handling ----------------
+
+on_net_message = (peer: int, b: u8[]):
+    global host_connected, host_last_heard, my_id, my_name, next_file_seq, next_reader_id, next_req_id, peers
+    if b.len() == 0: return
+    tag = int(b[0])
+    now = time()
+    if app_mode == MODE_GUEST and peer == host_peer: host_last_heard = now
+    else:
+        pi = find_peer_by_net(peer)
+        if pi >= 0: peers[pi].last_heard = now
+
+    if tag == MSG_PING:
+        net.send(peer, [u8(MSG_PONG)])
+        return
+    if tag == MSG_PONG: return
+
+    if tag == MSG_WELCOME and app_mode == MODE_GUEST:
+        if b.len() < 7: return
+        my_id = get_le(b, 1, 4)
+        my_name = "Peer {my_id + 1}"
+        host_connected = true
+        send_hello(peer, my_id, my_name)
+        # Announce any local files that were dropped while connecting
+        loop mut f in files:
+            if f.mine and not f.announced:
+                f.id = "{my_id}-{next_file_seq}"
+                next_file_seq += 1
+                f.owner_id = my_id
+                f.owner_name = my_name
+                f.announced = true
+                net.send(peer, encode_file_add(f))
+        log_event("welcome:{my_id}:{my_name}")
+        return
+
+    if tag == MSG_HELLO:
+        if b.len() < 7: return
+        at = 5
+        name = get_str(b, at)
+        if name == none: return
+        if app_mode == MODE_HOST:
+            pi = find_peer_by_net(peer)
+            if pi >= 0 and len(trim(name!)) > 0:
+                peers[pi].name = trim(name!)
+                broadcast_peers()
+        return
+
+    if tag == MSG_PEERS and app_mode == MODE_GUEST:
+        if b.len() < 3: return
+        cnt = get_le(b, 1, 2)
+        at = 3
+        list: PeerInfo[]
+        loop _ in [0..cnt):
+            if at + 4 > b.len(): break
+            pid = get_le(b, at, 4)
+            at += 4
+            nm = get_str(b, at)
+            if nm == none: break
+            if pid != my_id: list.push(PeerInfo(id = pid, name = nm!))
+        peers = list
+        return
+
+    if tag == MSG_FILE_ADD:
+        at = 1
+        fid = get_str(b, at)
+        if fid == none or at + 12 > b.len(): return
+        owner_id = get_le(b, at, 4)
+        at += 4
+        fsize = get_le(b, at, 8)
+        at += 8
+        fname = get_str(b, at)
+        if fname == none: return
+        oname = get_str(b, at)
+        if oname == none: return
+        if find_file(fid!) >= 0: return
+        safe = sanitize_name(fname!)
+        sender_id = owner_id
+        sender_name = oname!
+        if app_mode == MODE_HOST:
+            pi = find_peer_by_net(peer)
+            if pi >= 0:
+                sender_id = peers[pi].id
+                sender_name = peers[pi].name
+        f = SharedFile(
+            id = fid!,
+            name = safe,
+            size = max(fsize, 0),
+            owner_id = sender_id,
+            owner_name = sender_name,
+            mine = false,
+            state = .remote,
+            sources = if app_mode == MODE_HOST: [sender_id] else: []
+        )
+        files.push(f)
+        idx = files.len() - 1
+        # Host rebroadcasts to all other connected guests
+        if app_mode == MODE_HOST:
+            fwd = encode_file_add(f)
+            loop p in peers:
+                if p.net_peer >= 0 and p.net_peer != peer: net.send(p.net_peer, fwd)
+        log_event("file_add:{f.id}:{f.name}:{f.size}")
+        if auto_download: start_download(idx, true)
+        return
+
+    if tag == MSG_FILE_REMOVE:
+        at = 1
+        fid = get_str(b, at)
+        if fid == none: return
+        idx = find_file(fid!)
+        if idx < 0: return
+        if app_mode == MODE_HOST:
+            pi = find_peer_by_net(peer)
+            if pi >= 0 and files[idx].owner_id != peers[pi].id: return
+            remove_file_by_id(fid!, false)
+            loop p in peers:
+                if p.net_peer >= 0 and p.net_peer != peer: send_file_remove(p.net_peer, fid!)
+        else:
+            remove_file_by_id(fid!, false)
+        return
+
+    if tag == MSG_HAVE and app_mode == MODE_HOST:
+        at = 1
+        fid = get_str(b, at)
+        if fid == none: return
+        idx = find_file(fid!)
+        pi = find_peer_by_net(peer)
+        if idx >= 0 and pi >= 0:
+            pid = peers[pi].id
+            if not (pid in files[idx].sources): files[idx].sources.push(pid)
+        return
+
+    if tag == MSG_GET:
+        if b.len() < 7: return
+        req = get_le(b, 1, 4)
+        at = 5
+        fid = get_str(b, at)
+        if fid == none or at + 12 > b.len(): return
+        off = get_le(b, at, 8)
+        at += 8
+        length = get_le(b, at, 4)
+        handle_get_request(peer, req, fid!, off, length)
+        return
+
+    if tag == MSG_CANCEL:
+        if b.len() < 5: return
+        req = get_le(b, 1, 4)
+        i = outgoing.len() - 1
+        loop i >= 0:
+            if outgoing[i].peer == peer and outgoing[i].req_id == req: close_out_transfer(i)
+            i -= 1
+        k = proxies.len() - 1
+        loop k >= 0:
+            if proxies[k].dst_peer == peer and proxies[k].dst_req_id == req:
+                send_cancel(proxies[k].src_peer, proxies[k].proxy_req_id)
+                proxies.remove_at(k)
+            k -= 1
+        return
+
+    if tag == MSG_DATA:
+        if b.len() < 13: return
+        req = get_le(b, 1, 4)
+        off = get_le(b, 5, 8)
+        # Check if Host is proxying this transfer to another guest
+        if app_mode == MODE_HOST:
+            loop pr in proxies:
+                if pr.src_peer == peer and pr.proxy_req_id == req:
+                    fwd = b
+                    put_le(fwd, 1, 4, pr.dst_req_id)
+                    net.send(pr.dst_peer, fwd)
+                    return
+        handle_recv_data(req, off, b[13..])
+        return
+
+    if tag == MSG_EOF:
+        if b.len() < 9: return
+        req = get_le(b, 1, 4)
+        crc_val = u32(get_le(b, 5, 4))
+        if app_mode == MODE_HOST:
+            k = proxies.len() - 1
+            loop k >= 0:
+                if proxies[k].src_peer == peer and proxies[k].proxy_req_id == req:
+                    send_eof(proxies[k].dst_peer, proxies[k].dst_req_id, crc_val)
+                    proxies.remove_at(k)
+                    return
+                k -= 1
+        handle_recv_eof(req, crc_val)
+        return
+
+    if tag == MSG_ERR:
+        if b.len() < 7: return
+        req = get_le(b, 1, 4)
+        at = 5
+        msg = get_str(b, at) ?? "transfer error"
+        if app_mode == MODE_HOST:
+            k = proxies.len() - 1
+            loop k >= 0:
+                if proxies[k].src_peer == peer and proxies[k].proxy_req_id == req:
+                    send_err(proxies[k].dst_peer, proxies[k].dst_req_id, msg)
+                    proxies.remove_at(k)
+                    return
+                k -= 1
+        handle_recv_err(req, msg)
+        return
+
+# ---------------- sender / proxy logic ----------------
+
+handle_get_request = (peer: int, req: int, fid: str, off: int, length: int):
+    global next_reader_id, next_req_id
+    # 1. Existing outgoing transfer: extend sliding window!
+    loop mut ot in outgoing:
+        if ot.peer == peer and ot.req_id == req:
+            new_lim = min(off + length, ot.size)
+            if new_lim > ot.limit: ot.limit = new_lim
+            return
+    # 2. Existing proxy transfer: forward sliding-window credit to source peer!
+    if app_mode == MODE_HOST:
+        loop pr in proxies:
+            if pr.dst_peer == peer and pr.dst_req_id == req:
+                send_get(pr.src_peer, pr.proxy_req_id, pr.file_id, off, length)
+                return
+    idx = find_file(fid)
+    if idx < 0:
+        send_err(peer, req, "file not found")
+        return
+    f = files[idx]
+    if off < 0 or off > f.size:
+        send_err(peer, req, "invalid offset")
+        return
+    # 3. Serve directly from local complete copy if we have it
+    have_local = (f.state == .local or f.state == .done) and ((TARGET == "wasm" and f.handle >= 0) or (TARGET != "wasm" and len(f.local_path) > 0))
+    if have_local:
+        rid = next_reader_id
+        next_reader_id += 1
+        ot = OutTransfer(
+            reader_id = rid,
+            peer = peer,
+            req_id = req,
+            file_id = fid,
+            handle = f.handle,
+            local_path = f.local_path,
+            size = f.size,
+            offset = off,
+            limit = min(off + length, f.size),
+            crc = crc_init(),
+            speed_at = time()
+        )
+        outgoing.push(ot)
+        return
+    # 4. Host proxies to an online peer that has the file
+    if app_mode == MODE_HOST:
+        src = pick_source_net_peer(f, peer)
+        if src >= 0:
+            preq = next_req_id
+            next_req_id += 1
+            proxies.push(ProxyTransfer(proxy_req_id = preq, dst_peer = peer, dst_req_id = req, src_peer = src, file_id = fid))
+            send_get(src, preq, fid, off, length)
+            return
+    send_err(peer, req, "file unavailable")
+
+# Native seek helper: seeks an open File to exact byte offset
+native_seek_to = (f: mut File, cur: int, target: int) -> bool:
+    if target == cur: return true
+    when TARGET == "linux":
+        r = syscall(8, f.handle, target, 0)
+        if r == target:
+            f.buf.clear()
+            f.pos = 0
+            f.done = false
+            return true
+    # Portable fallback: skip forward in 64 KB blocks
+    rem = target - cur
+    if rem < 0: return false
+    loop rem > 0:
+        step = min(rem, 65536)
+        b = read_bytes(f, step)
+        if b is FileError or b.len() == 0: return false
+        rem -= b.len()
+    true
+
+pump_outgoing = ():
+    global rr_cursor
+    if outgoing.len() == 0: return
+    t0 = time()
+    stalled = 0
+    loop outgoing.len() > 0 and time() - t0 < PUMP_BUDGET_S:
+        if rr_cursor >= outgoing.len(): rr_cursor = 0
+        i = rr_cursor
+        ot = outgoing[i]
+        # Finished sending all bytes of the file? Send EOF + CRC32!
+        if ot.offset >= ot.size:
+            send_eof(ot.peer, ot.req_id, crc_finish(ot.crc))
+            close_out_transfer(i)
+            stalled = 0
+            continue
+        # Waiting for sliding-window credit or WebRTC backlog drain?
+        if ot.offset >= ot.limit or net.backlog(ot.peer) >= max_backlog():
+            rr_cursor += 1
+            stalled += 1
+            if stalled >= outgoing.len(): break
+            continue
+        want = min(CHUNK_SIZE, min(ot.limit - ot.offset, ot.size - ot.offset))
+        chunk: u8[]
+        got = 0
+        when TARGET == "wasm":
+            n = io_read_chunk(ot.reader_id, ot.handle, ot.offset, want, data(read_scratch))
+            if n == -1:
+                # Prefetch block is loading asynchronously — check next transfer
+                rr_cursor += 1
+                stalled += 1
+                if stalled >= outgoing.len(): break
+                continue
+            if n < -1:
+                send_err(ot.peer, ot.req_id, "could not read local file")
+                close_out_transfer(i)
+                stalled = 0
+                continue
+            got = n
+            if got > 0: chunk = read_scratch[..got)
+        else:
+            if outgoing[i].native_file == none:
+                nf = open_file(ot.local_path)
+                if nf == none:
+                    send_err(ot.peer, ot.req_id, "could not open local file")
+                    close_out_transfer(i)
+                    stalled = 0
+                    continue
+                outgoing[i].native_file = nf
+                outgoing[i].native_pos = 0
+                if ot.offset > 0:
+                    if not native_seek_to(outgoing[i].native_file!, 0, ot.offset):
+                        send_err(ot.peer, ot.req_id, "could not seek local file")
+                        close_out_transfer(i)
+                        stalled = 0
+                        continue
+                    outgoing[i].native_pos = ot.offset
+            if outgoing[i].native_pos != ot.offset:
+                if not native_seek_to(outgoing[i].native_file!, outgoing[i].native_pos, ot.offset):
+                    send_err(ot.peer, ot.req_id, "could not seek local file")
+                    close_out_transfer(i)
+                    stalled = 0
+                    continue
+                outgoing[i].native_pos = ot.offset
+            r = read_bytes(outgoing[i].native_file!, want)
+            if r is FileError:
+                send_err(ot.peer, ot.req_id, "read error: {r.message}")
+                close_out_transfer(i)
+                stalled = 0
+                continue
+            chunk = r
+            got = chunk.len()
+            outgoing[i].native_pos += got
+        if got == 0:
+            send_err(ot.peer, ot.req_id, "unexpected end of file")
+            close_out_transfer(i)
+            stalled = 0
+            continue
+        # Send MSG_DATA: [7][req_id:4][offset:8][chunk]
+        pkt: u8[] = [u8(MSG_DATA)]
+        append_le(pkt, ot.req_id, 4)
+        append_le(pkt, ot.offset, 8)
+        pkt.extend(chunk)
+        net.send(ot.peer, pkt)
+        outgoing[i].crc = crc_update(outgoing[i].crc, chunk)
+        outgoing[i].offset += got
+        outgoing[i].speed_bytes += got
+        now = time()
+        dt = now - outgoing[i].speed_at
+        if dt >= 0.35:
+            inst = f64(outgoing[i].speed_bytes) / dt
+            outgoing[i].speed_bps = if outgoing[i].speed_bps == 0.0: inst else: outgoing[i].speed_bps * 0.65 + inst * 0.35
+            outgoing[i].speed_bytes = 0
+            outgoing[i].speed_at = now
+        if outgoing[i].offset >= outgoing[i].size:
+            send_eof(outgoing[i].peer, outgoing[i].req_id, crc_finish(outgoing[i].crc))
+            close_out_transfer(i)
+        else:
+            rr_cursor += 1
+        stalled = 0
+
+# ---------------- receiver data / completion logic ----------------
+
+handle_recv_data = (req: int, off: int, chunk: u8[]):
+    idx = -1
+    loop i in 0.. and f in files:
+        if f.state == .downloading and f.req_id == req:
+            idx = i
+            break
+    if idx < 0: return
+    if off != files[idx].recv_bytes:
+        # Ignore stale/duplicate offset
+        return
+    if chunk.len() > 0:
+        when TARGET == "wasm":
+            ok = io_recv_write(files[idx].handle, off, data(chunk), chunk.len())
+            if ok == 0:
+                fail_download(idx, "storage write failed")
+                return
+        else:
+            if files[idx].recv_file != none:
+                ok = write(files[idx].recv_file!, chunk)
+                if not ok:
+                    fail_download(idx, "disk write failed: {file_error()}")
+                    return
+                files[idx].flushed_bytes = off + chunk.len()
+            else:
+                fail_download(idx, "file handle closed")
+                return
+        files[idx].crc = crc_update(files[idx].crc, chunk)
+        files[idx].recv_bytes += chunk.len()
+        files[idx].speed_bytes += chunk.len()
+        now = time()
+        dt = now - files[idx].speed_at
+        if dt >= 0.35:
+            inst = f64(files[idx].speed_bytes) / dt
+            files[idx].speed_bps = if files[idx].speed_bps == 0.0: inst else: files[idx].speed_bps * 0.65 + inst * 0.35
+            files[idx].speed_bytes = 0
+            files[idx].speed_at = now
+    refill_window(idx)
+
+handle_recv_eof = (req: int, expected_crc: u32):
+    idx = -1
+    loop i in 0.. and f in files:
+        if f.state == .downloading and f.req_id == req:
+            idx = i
+            break
+    if idx < 0: return
+    files[idx].eof_seen = true
+    files[idx].eof_crc = expected_crc
+    if files[idx].recv_bytes != files[idx].size:
+        fail_download(idx, "incomplete transfer ({files[idx].recv_bytes} of {files[idx].size} bytes)")
+        return
+    got_crc = crc_finish(files[idx].crc)
+    if got_crc != expected_crc:
+        fail_download(idx, "integrity check failed (CRC mismatch)")
+        return
+    when TARGET == "wasm":
+        files[idx].state = .finalizing
+        io_recv_finish(files[idx].handle)
+    else:
+        if files[idx].recv_file != none:
+            files[idx].recv_file!.close()
+            files[idx].recv_file = none
+        if not rename_file(files[idx].part_path, files[idx].local_path):
+            fail_download(idx, "could not finalize file: {file_error()}")
+            return
+        files[idx].part_path = ""
+        complete_download(idx)
+
+handle_recv_err = (req: int, msg: str):
+    loop i in 0.. and f in files:
+        if f.state == .downloading and f.req_id == req:
+            fail_download(i, msg)
+            return
+
+fail_download = (idx: int, msg: str):
+    if idx < 0 or idx >= files.len(): return
+    src = pick_source_net_peer(files[idx], -1)
+    if src >= 0 and files[idx].req_id > 0: send_cancel(src, files[idx].req_id)
+    files[idx].req_id = 0
+    files[idx].speed_bps = 0.0
+    files[idx].err_msg = msg
+    files[idx].state = .failed
+    cleanup_file_storage(files[idx])
+    notify("Failed: {files[idx].name} ({msg})")
+    log_event("recv_err:{files[idx].id}:{msg}")
+
+complete_download = (idx: int):
+    files[idx].state = .done
+    files[idx].req_id = 0
+    files[idx].speed_bps = 0.0
+    files[idx].flushed_bytes = files[idx].size
+    files[idx].recv_bytes = files[idx].size
+    # Advertise that we now also hold a complete copy
+    if app_mode == MODE_HOST:
+        if not (0 in files[idx].sources): files[idx].sources.push(0)
+    else if host_peer >= 0 and host_connected:
+        send_have(host_peer, files[idx].id)
+    log_event("recv_done:{files[idx].id}:{files[idx].name}:{files[idx].size}:{files[idx].local_path}")
+    when TARGET == "wasm":
+        if files[idx].auto_trigger and files[idx].handle >= 0:
+            io_download(files[idx].handle, data(files[idx].name), len(files[idx].name))
+            files[idx].downloaded_once = true
+            notify("Downloaded {files[idx].name} ({fmt_bytes(files[idx].size)})")
+        else:
+            notify("Ready: {files[idx].name} ({fmt_bytes(files[idx].size)})")
+    else:
+        notify("Saved {files[idx].name} to {dir_name(files[idx].local_path)}")
+
+refill_window = (idx: int):
+    f = files[idx]
+    if f.state != .downloading or f.eof_seen: return
+    if f.requested_bytes >= f.size: return
+    if f.requested_bytes - f.flushed_bytes <= WINDOW_REFILL:
+        src = pick_source_net_peer(f, -1)
+        if src < 0: return
+        want = min(WINDOW_BYTES - (f.requested_bytes - f.flushed_bytes), f.size - f.requested_bytes)
+        if want > 0:
+            off = f.requested_bytes
+            files[idx].requested_bytes += want
+            send_get(src, f.req_id, f.id, off, want)
+
+poll_downloads = ():
+    when TARGET == "wasm":
+        loop i in 0.. and f in files:
+            if f.state == .downloading and f.handle >= 0:
+                fl = io_recv_flushed(f.handle)
+                if fl < 0:
+                    ebuf = fill(u8(0), 512)
+                    en = io_recv_error(f.handle, data(ebuf), 512)
+                    msg = if en > 0: str_from_bytes(ebuf[..en)) else: "storage error"
+                    fail_download(i, msg)
+                    continue
+                files[i].flushed_bytes = fl
+                refill_window(i)
+            else if f.state == .finalizing and f.handle >= 0:
+                rd = io_recv_ready(f.handle)
+                if rd < 0:
+                    ebuf = fill(u8(0), 512)
+                    en = io_recv_error(f.handle, data(ebuf), 512)
+                    msg = if en > 0: str_from_bytes(ebuf[..en)) else: "storage finalize error"
+                    fail_download(i, msg)
+                else if rd == 1:
+                    complete_download(i)
+
+# ---------------- local file input (drops + picker) ----------------
+
+poll_local_inputs = ():
+    global native_open_dlg, native_save_dlg, native_save_fid
+    when TARGET == "wasm":
+        nbuf = fill(u8(0), 1024)
+        meta = [0, 0]
+        loop true:
+            n = io_poll_added(data(nbuf), 1024, data(meta))
+            if n < 0: break
+            nm = str_from_bytes(nbuf[..n))
+            add_local_file(nm, meta[1], meta[0], "")
+    else:
+        loop path in dropped_files():
+            if is_dir(path):
+                notify("Folders cannot be dropped directly — drop the files inside")
+                continue
+            sz = file_size(path)
+            if sz == none:
+                notify("Could not read {file_name(path)}")
+                continue
+            add_local_file(file_name(path), sz!, -1, path)
+        if native_open_dlg >= 0:
+            if let paths = file_dialog_result(native_open_dlg):
+                native_open_dlg = -1
+                loop path in paths:
+                    if is_dir(path): continue
+                    sz = file_size(path)
+                    if sz != none: add_local_file(file_name(path), sz!, -1, path)
+        if native_save_dlg >= 0:
+            if let paths = file_dialog_result(native_save_dlg):
+                native_save_dlg = -1
+                if paths.len() > 0:
+                    idx = find_file(native_save_fid)
+                    if idx >= 0 and len(files[idx].local_path) > 0:
+                        if copy_file_streaming(files[idx].local_path, paths[0]):
+                            notify("Saved {file_name(paths[0])}")
+                        else:
+                            notify("Could not save: {file_error()}")
+                native_save_fid = ""
+
+open_add_files = ():
+    global native_open_dlg
+    when TARGET == "wasm":
+        io_pick_files()
+    else:
+        if native_open_dlg < 0:
+            native_open_dlg = open_file_dialog([], true, "Add files to share")
+
+# ---------------- keepalive ----------------
+
+pump_keepalive = ():
+    global host_last_ping
+    now = time()
+    if app_mode == MODE_HOST:
+        loop mut p in peers:
+            if p.net_peer >= 0 and now - p.last_ping >= 15.0:
+                p.last_ping = now
+                net.send(p.net_peer, [u8(MSG_PING)])
+    else if app_mode == MODE_GUEST and host_peer >= 0 and host_connected:
+        if now - host_last_ping >= 15.0:
+            host_last_ping = now
+            net.send(host_peer, [u8(MSG_PING)])
+
+# ---------------- startup ----------------
+
+invite.server(MATCH_SERVER)
+if invite.from_link():
+    app_mode = MODE_INVITE
+    joined_code = trim(env("ROOM") ?? "").upper()
+else:
+    start_hosting()
+
+# ---------------- update loop ----------------
+
+update = (dt: f64):
+    if app_mode == MODE_HOST:
+        loop c in invite.arrivals(): on_guest_connected(c.peer)
+    loop e in net.receive():
+        if e.kind == .message: on_net_message(e.peer, e.data)
+        else if e.kind == .left: on_peer_left(e.peer)
+    poll_local_inputs()
+    poll_downloads()
+    pump_outgoing()
+    pump_keepalive()
+
+# ---------------- drawn vector icons ----------------
+
+draw_file_icon = (k: FileKind, r: Rect):
+    c = kind_color(k)
+    s = f64(min(r.w, r.h))
+    x = f64(r.x) + (f64(r.w) - s) / 2.0
+    y = f64(r.y) + (f64(r.h) - s) / 2.0
+    # Page body with folded corner
+    px = x + s * 0.16
+    py = y + s * 0.08
+    pw = s * 0.68
+    ph = s * 0.84
+    fold = s * 0.20
+    polygon([
+        vec2(px, py),
+        vec2(px + pw - fold, py),
+        vec2(px + pw, py + fold),
+        vec2(px + pw, py + ph),
+        vec2(px, py + ph)
+    ], with_alpha(c, 0.22))
+    polygon([
+        vec2(px + pw - fold, py),
+        vec2(px + pw, py + fold),
+        vec2(px + pw - fold, py + fold)
+    ], with_alpha(c, 0.55))
+    # Border lines
+    edge = with_alpha(c, 0.85)
+    line(vec2(px, py), vec2(px + pw - fold, py), 1.5, edge)
+    line(vec2(px + pw - fold, py), vec2(px + pw, py + fold), 1.5, edge)
+    line(vec2(px + pw, py + fold), vec2(px + pw, py + ph), 1.5, edge)
+    line(vec2(px + pw, py + ph), vec2(px, py + ph), 1.5, edge)
+    line(vec2(px, py + ph), vec2(px, py), 1.5, edge)
+    # Glyph inside
+    cx = px + pw * 0.5
+    cy = py + ph * 0.58
+    match k:
+        .image:
+            circle(vec2(px + pw * 0.32, py + ph * 0.44), s * 0.06, c)
+            polygon([vec2(px + pw * 0.18, py + ph * 0.82), vec2(px + pw * 0.46, py + ph * 0.56), vec2(px + pw * 0.64, py + ph * 0.72), vec2(px + pw * 0.78, py + ph * 0.62), vec2(px + pw * 0.84, py + ph * 0.82)], with_alpha(c, 0.9))
+        .video:
+            polygon([vec2(cx - s * 0.09, cy - s * 0.13), vec2(cx + s * 0.14, cy), vec2(cx - s * 0.09, cy + s * 0.13)], c)
+        .audio:
+            circle(vec2(cx - s * 0.08, cy + s * 0.10), s * 0.07, c)
+            line(vec2(cx - s * 0.02, cy + s * 0.08), vec2(cx - s * 0.02, cy - s * 0.14), 2.0, c)
+            line(vec2(cx - s * 0.02, cy - s * 0.14), vec2(cx + s * 0.12, cy - s * 0.10), 2.5, c)
+        .archive:
+            loop j in [0..3):
+                rect(vec2(cx - s * 0.07, py + ph * (0.36 + f64(j) * 0.16)), vec2(s * 0.14, s * 0.07), c)
+        .code:
+            line(vec2(cx - s * 0.14, cy), vec2(cx - s * 0.05, cy - s * 0.09), 2.0, c)
+            line(vec2(cx - s * 0.14, cy), vec2(cx - s * 0.05, cy + s * 0.09), 2.0, c)
+            line(vec2(cx + s * 0.14, cy), vec2(cx + s * 0.05, cy - s * 0.09), 2.0, c)
+            line(vec2(cx + s * 0.14, cy), vec2(cx + s * 0.05, cy + s * 0.09), 2.0, c)
+        _:
+            line(vec2(px + pw * 0.22, py + ph * 0.48), vec2(px + pw * 0.78, py + ph * 0.48), 2.0, with_alpha(c, 0.85))
+            line(vec2(px + pw * 0.22, py + ph * 0.62), vec2(px + pw * 0.78, py + ph * 0.62), 2.0, with_alpha(c, 0.85))
+            line(vec2(px + pw * 0.22, py + ph * 0.76), vec2(px + pw * 0.58, py + ph * 0.76), 2.0, with_alpha(c, 0.65))
+
+draw_folder_hero = (r: Rect, lit: bool):
+    s = f64(min(r.w, r.h))
+    cx = f64(r.x) + f64(r.w) * 0.5
+    cy = f64(r.y) + f64(r.h) * 0.5
+    c = if lit: COL_CYAN else: rgb(0.36, 0.62, 0.88)
+    # Soft glow behind folder
+    circle_gradient(vec2(cx, cy), s * 0.52, with_alpha(c, if lit: 0.28 else: 0.14), with_alpha(c, 0.0))
+    # Back tab (flush with top-left of folder body)
+    fw = s * 0.74
+    fh = s * 0.50
+    fx = cx - fw * 0.5
+    fy = cy - fh * 0.36
+    rect_rounded(fx, fy - s * 0.08, fw * 0.38, s * 0.14, 5.0, with_alpha(c, 0.42))
+    # Main folder body
+    rect_rounded(fx, fy, fw, fh, 9.0, with_alpha(c, if lit: 0.36 else: 0.22))
+    rect_rounded_outline(fx, fy, fw, fh, 9.0, 2.0, with_alpha(c, if lit: 0.95 else: 0.72))
+    # Upward drop arrow inside folder
+    ax = cx
+    ay = fy + fh * 0.54
+    line(vec2(ax, ay + s * 0.13), vec2(ax, ay - s * 0.11), 3.0, with_alpha(WHITE, 0.92))
+    line(vec2(ax - s * 0.10, ay - s * 0.02), vec2(ax, ay - s * 0.12), 3.0, with_alpha(WHITE, 0.92))
+    line(vec2(ax + s * 0.10, ay - s * 0.02), vec2(ax, ay - s * 0.12), 3.0, with_alpha(WHITE, 0.92))
+
+# Custom crisp checkbox widget using layout.row + layout.slot
+draw_checkbox = (checked: bool, caption: str, key: str) -> bool:
+    bg = if checked: rgba(0.32, 0.72, 1.0, 0.10) else: rgba(1, 1, 1, 0.03)
+    bd = ui.Border(if checked: rgba(0.32, 0.72, 1.0, 0.38) else: rgba(1, 1, 1, 0.12))
+    st = ui.row(key = key, pad = ui.insets(8, 6, 10, 6), gap = 8, cross = .center, radius = 7.0, color = bg, border = bd, focusable = true, ():
+        ui.slot(width = ui.fixed(18), height = ui.fixed(18), (r: Rect):
+            x = f64(r.x)
+            y = f64(r.y)
+            s = f64(min(r.w, r.h))
+            if checked:
+                rect_rounded(x, y, s, s, 4.0, COL_CYAN)
+                # Checkmark
+                line(vec2(x + s * 0.22, y + s * 0.52), vec2(x + s * 0.43, y + s * 0.74), 2.3, rgb(0.04, 0.07, 0.12))
+                line(vec2(x + s * 0.43, y + s * 0.74), vec2(x + s * 0.80, y + s * 0.28), 2.3, rgb(0.04, 0.07, 0.12))
+            else:
+                rect_rounded(x, y, s, s, 4.0, rgba(0, 0, 0, 0.28))
+                rect_rounded_outline(x, y, s, s, 4.0, 1.5, rgba(1, 1, 1, 0.38))
+        )
+        ui.label(caption, size = 15, color = if checked: hud_style.text else: hud_style.muted)
+    )
+    if st.clicked: return not checked
+    checked
+
+# ---------------- transfer stats helpers ----------------
+
+upload_summary = (fid: str) -> (int, f64, f64):
+    # Returns (active_upload_count, avg_fraction, total_bps)
+    cnt = 0
+    frac_sum = 0.0
+    bps = 0.0
+    loop ot in outgoing:
+        if ot.file_id == fid:
+            cnt += 1
+            frac_sum += if ot.size > 0: f64(ot.offset) / f64(ot.size) else: 1.0
+            bps += ot.speed_bps
+    if cnt == 0: return (0, 0.0, 0.0)
+    (cnt, frac_sum / f64(cnt), bps)
+
+total_speeds = () -> (f64, f64):
+    dl = 0.0
+    ul = 0.0
+    loop f in files:
+        if f.state == .downloading: dl += f.speed_bps
+    loop ot in outgoing: ul += ot.speed_bps
+    (dl, ul)
+
+room_route_label = () -> str:
+    if app_mode == MODE_GUEST and host_peer >= 0:
+        r = net.route(host_peer)
+        if r == "direct": return "Direct P2P"
+        if r == "relay": return "Relayed (TURN)"
+        return ""
+    if app_mode == MODE_HOST:
+        has_direct = false
+        has_relay = false
+        loop p in peers:
+            if p.net_peer >= 0:
+                r = net.route(p.net_peer)
+                if r == "direct": has_direct = true
+                else if r == "relay": has_relay = true
+        if has_direct and not has_relay: return "Direct P2P"
+        if has_relay and not has_direct: return "Relayed (TURN)"
+        if has_direct and has_relay: return "Direct + Relayed"
+    ""
+
+# ---------------- UI sections ----------------
+
+draw_backdrop = (v: Rect):
+    rect_gradient(f64(v.x), f64(v.y), f64(v.w), f64(v.h), COL_BG_TOP, COL_BG_BOT)
+    circle_gradient(vec2(v.x + v.w * 0.14, v.y + v.h * 0.08), f64(max(v.w, v.h)) * 0.50, rgba(0.20, 0.56, 0.92, 0.09), rgba(0.20, 0.56, 0.92, 0.0))
+    circle_gradient(vec2(v.x + v.w * 0.88, v.y + v.h * 0.92), f64(max(v.w, v.h)) * 0.45, rgba(0.24, 0.78, 0.62, 0.06), rgba(0.24, 0.78, 0.62, 0.0))
+
+draw_header = (compact: bool, phone: bool):
+    global copied_until, join_bar_open, join_input, app_mode, joined_code
+    people = peers.len() + 1
+    dot_col = COL_AMBER
+    status_pill = "Connecting..."
+    if app_mode == MODE_HOST:
+        code = invite.room_code()
+        rst = invite.room_status()
+        if starts_with(rst, "Waiting") or starts_with(rst, "Open:") or peers.len() > 0:
+            dot_col = COL_GREEN
+            status_pill = if len(code) > 0: "Room {code}" else: "Hosting"
+        else if starts_with(rst, "The matchmaking server cannot"):
+            dot_col = COL_RED
+            status_pill = "Server unreachable"
+        else if len(code) > 0:
+            dot_col = COL_AMBER
+            status_pill = "Room {code}"
+    else if app_mode == MODE_GUEST:
+        if host_connected:
+            dot_col = COL_GREEN
+            status_pill = if len(joined_code) > 0: "Room {joined_code}" else: "Connected"
+        else:
+            dot_col = COL_RED
+            status_pill = "Disconnected"
+
+    ui.panel(width = ui.grow(), pad = ui.insets(if compact: 12 else: 16, if compact: 10 else: 12, if compact: 12 else: 16, if compact: 10 else: 12), gap = 10, ():
+        # Top row: Brand + status badge + actions
+        ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+            ui.label("File Drop", size = if compact: 22 else: 26, color = WHITE)
+            # Connection pill
+            ui.row(pad = ui.insets(10, 5, 10, 5), gap = 7, cross = .center, radius = 14, color = rgba(1, 1, 1, 0.06), border = ui.Border(rgba(1, 1, 1, 0.09)), ():
+                ui.slot(width = ui.fixed(9), height = ui.fixed(9), (r: Rect):
+                    circle(vec2(f64(r.x) + f64(r.w) * 0.5, f64(r.y) + f64(r.h) * 0.5), 4.2, dot_col)
+                )
+                ui.label(status_pill, size = 14, color = hud_style.text)
+            )
+            # People count badge
+            if not phone:
+                who = if people == 1: "Just you" else: "{people} people in room"
+                ui.row(pad = ui.insets(10, 5, 10, 5), radius = 14, color = if people > 1: rgba(0.26, 0.84, 0.56, 0.14) else: rgba(1, 1, 1, 0.04), ():
+                    ui.label(who, size = 14, color = if people > 1: COL_GREEN else: hud_style.muted)
+                )
+            ui.space(width = ui.grow())
+            if app_mode == MODE_HOST:
+                if ui.button(if join_bar_open: "Close" else: "Join room", key = "toggle_join"):
+                    join_bar_open = not join_bar_open
+            else:
+                if not host_connected and len(joined_code) > 0:
+                    if ui.button("Reconnect", key = "reconnect"):
+                        invite.join("room=" + joined_code)
+                        app_mode = MODE_INVITE
+                if ui.button("My room", key = "my_room"):
+                    start_hosting()
+        )
+
+        # Shareable link bar (when hosting)
+        if app_mode == MODE_HOST:
+            link = invite.room_link(WEB_PAGE)
+            code = invite.room_code()
+            rst = invite.room_status()
+            ui.row(width = ui.grow(), gap = 8, cross = .center, ():
+                # Link display box (clicking it also copies!)
+                shown_link = if len(link) > 0: link else: if len(code) > 0: "Room code: {code}" else: rst
+                link_st = ui.row(key = "link_box", width = ui.grow(), pad = ui.insets(12, 8, 12, 8), radius = 7, color = rgba(0, 0, 0, 0.28), border = ui.Border(rgba(0.32, 0.72, 1.0, 0.26)), focusable = true, ():
+                    ui.slot(width = ui.grow(), height = ui.fixed(20), (r: Rect):
+                        t = fit_text(shown_link, f64(r.w), 15.0)
+                        text(t, vec2(r.x, f64(r.y) + (f64(r.h) - 15.0) * 0.5), 15.0, COL_CYAN, mono = true)
+                    )
+                )
+                copy_label = if time() < copied_until: "Copied!" else: "Copy link"
+                if (ui.button(copy_label, key = "copy_link", enabled = len(link) > 0 or len(code) > 0) or link_st.clicked) and (len(link) > 0 or len(code) > 0):
+                    set_clipboard(if len(link) > 0: link else: code)
+                    copied_until = time() + 2.0
+                    notify("Room link copied — send it to connect")
+                if can_share() and len(link) > 0:
+                    if ui.button("Share", key = "share_link"): share(link)
+                if not phone:
+                    if ui.button("New code", key = "new_code"):
+                        invite.new_room_code()
+                        notify("New room code: {invite.room_code()}")
+                        log_event("room:{invite.room_code()}")
+            )
+            # Fallback hint if matchmaking server is unreachable
+            if starts_with(rst, "The matchmaking server cannot") or starts_with(rst, "This browser has WebRTC"):
+                ui.row(width = ui.grow(), gap = 10, cross = .center, pad = ui.insets(10, 6, 10, 6), radius = 6, color = rgba(0.95, 0.42, 0.44, 0.14), ():
+                    ui.label(rst, size = 14, color = COL_RED, wrap = true, width = ui.grow())
+                    if not starts_with(rst, "This browser has WebRTC"):
+                        if ui.button("Invite with code", key = "code_fallback"):
+                            invite.start_codes(reliable = true)
+                            app_mode = MODE_INVITE
+                )
+
+        # Inline Join Room bar
+        if join_bar_open and app_mode == MODE_HOST:
+            ui.row(width = ui.grow(), gap = 8, cross = .center, ():
+                join_input = ui.text_field(join_input, hint = "Paste room link or 5-letter code (e.g. KX7P4)", max_chars = 400, width = ui.grow(), key = "join_input")
+                submitted = false
+                if let st = ui.get("join_input", root = "drop"): submitted = st.submitted
+                if (ui.button("Connect", key = "join_go", enabled = len(trim(join_input)) > 0) or submitted) and len(trim(join_input)) > 0:
+                    target = trim(join_input)
+                    join_bar_open = false
+                    join_input = ""
+                    joined_code = ""
+                    if len(target) <= 12 and (index_of(target, "=") ?? -1) < 0: joined_code = target.upper()
+                    invite.join(target)
+                    app_mode = MODE_INVITE
+                if ui.button("Code invite", key = "join_serverless"):
+                    join_bar_open = false
+                    invite.start_codes(reliable = true)
+                    app_mode = MODE_INVITE
+            )
+    )
+
+draw_toolbar = (compact: bool, phone: bool):
+    global auto_download
+    remote_cnt = 0
+    total_bytes = 0
+    loop f in files:
+        total_bytes += f.size
+        if not f.mine: remote_cnt += 1
+    dl_bps, ul_bps = total_speeds()
+
+    ui.row(width = ui.grow(), gap = if compact: 8 else: 10, cross = .center, ():
+        if ui.button("+ Add files", key = "add_files"): open_add_files()
+        dl_label = if remote_cnt > 0: "Download all ({remote_cnt})" else: "Download all"
+        if ui.button(dl_label, key = "dl_all", enabled = remote_cnt > 0): download_all_files()
+        auto_label = if phone: "Auto-download" else: "Auto-download files from others"
+        was_auto = auto_download
+        auto_download = draw_checkbox(auto_download, auto_label, "auto_dl")
+        if auto_download and not was_auto:
+            # Start downloading any waiting remote files immediately when checked on
+            loop i in 0.. and f in files:
+                if not f.mine and f.state == .remote: start_download(i, true)
+        if not phone:
+            ui.space(width = ui.grow())
+            if dl_bps > 10.0 or ul_bps > 10.0:
+                sp = ""
+                if dl_bps > 10.0: sp += "↓ {fmt_speed(dl_bps)}"
+                if ul_bps > 10.0:
+                    if len(sp) > 0: sp += "  "
+                    sp += "↑ {fmt_speed(ul_bps)}"
+                ui.row(pad = ui.insets(10, 5, 10, 5), radius = 12, color = rgba(0.32, 0.72, 1.0, 0.14), ():
+                    ui.label(sp, size = 14, color = COL_CYAN)
+                )
+            summary = if files.len() == 0: "Empty folder" else: "{files.len()} {if files.len() == 1: "file" else: "files"} · {fmt_bytes(total_bytes)}"
+            ui.label(summary, size = 14, color = hud_style.muted)
+    )
+
+draw_file_row = (idx: int, compact: bool, phone: bool):
+    f = files[idx]
+    k = file_kind(f.name)
+    ul_cnt, ul_frac, ul_bps = upload_summary(f.id)
+
+    row_bg = match f.state:
+        .downloading: rgba(0.32, 0.72, 1.0, 0.08)
+        .failed: rgba(0.95, 0.42, 0.44, 0.08)
+        .done: rgba(0.26, 0.84, 0.56, 0.05)
+        _: rgba(1, 1, 1, 0.035)
+    row_edge = match f.state:
+        .downloading: rgba(0.32, 0.72, 1.0, 0.28)
+        .failed: rgba(0.95, 0.42, 0.44, 0.28)
+        _: rgba(1, 1, 1, 0.07)
+
+    ui.row(key = "row_{f.id}", width = ui.grow(), pad = ui.insets(12, 10, 12, 10), gap = 12, cross = .center, radius = 9, color = row_bg, border = ui.Border(row_edge), ():
+        # File type icon
+        ui.slot(width = ui.fixed(34), height = ui.fixed(34), (r: Rect): draw_file_icon(k, r))
+
+        # Main info column: name, metadata, and progress bar
+        ui.column(width = ui.grow(), gap = 4, ():
+            # Line 1: Filename + Size + Sender pill
+            ui.row(width = ui.grow(), gap = 8, cross = .center, ():
+                ui.slot(width = ui.grow(), height = ui.fixed(20), (r: Rect):
+                    text(fit_text(f.name, f64(r.w), 16.0), vec2(r.x, f64(r.y) + 2.0), 16.0, hud_style.text)
+                )
+                ui.label(fmt_bytes(f.size), size = 14, color = hud_style.muted)
+                if not phone:
+                    tag_text = if f.mine: "You" else: f.owner_name
+                    tag_col = if f.mine: rgba(0.32, 0.72, 1.0, 0.16) else: rgba(1, 1, 1, 0.07)
+                    tag_tc = if f.mine: COL_CYAN else: hud_style.muted
+                    ui.row(pad = ui.insets(8, 2, 8, 2), radius = 10, color = tag_col, ():
+                        ui.label(tag_text, size = 13, color = tag_tc)
+                    )
+            )
+
+            # Line 2: Transfer status & progress
+            match f.state:
+                .local:
+                    if ul_cnt > 0:
+                        pct = int(ul_frac * 100.0)
+                        sp_txt = if ul_bps > 10.0: " · {fmt_speed(ul_bps)}" else: ""
+                        to_txt = if ul_cnt == 1: "Sending to 1 peer" else: "Sending to {ul_cnt} peers"
+                        ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+                            ui.bar(ul_frac, color = COL_CYAN, width = ui.grow(), height = 6)
+                            ui.label("{to_txt} · {pct}%{sp_txt}", size = 13, color = COL_CYAN)
+                        )
+                    else:
+                        ui.label("Shared with room", size = 13, color = hud_style.muted)
+                .remote:
+                    ui.label("Ready to download", size = 13, color = hud_style.muted)
+                .downloading:
+                    frac = if f.size > 0: clamp(f64(f.recv_bytes) / f64(f.size), 0.0, 1.0) else: 1.0
+                    pct = int(frac * 100.0)
+                    rem = max(f.size - f.recv_bytes, 0)
+                    detail = "{fmt_bytes(f.recv_bytes)} / {fmt_bytes(f.size)} ({pct}%)"
+                    if f.speed_bps > 10.0:
+                        detail += " · {fmt_speed(f.speed_bps)} · {fmt_eta(f64(rem) / f.speed_bps)} left"
+                    ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+                        ui.bar(frac, color = COL_CYAN, width = ui.grow(), height = 7)
+                        ui.label(detail, size = 13, color = COL_CYAN)
+                    )
+                .finalizing:
+                    ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+                        ui.bar(1.0, color = COL_GREEN, width = ui.grow(), height = 7)
+                        ui.label("Finalizing file...", size = 13, color = COL_GREEN)
+                    )
+                .paused:
+                    frac = if f.size > 0: clamp(f64(f.flushed_bytes) / f64(f.size), 0.0, 1.0) else: 0.0
+                    pct = int(frac * 100.0)
+                    ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+                        ui.bar(frac, color = COL_AMBER, width = ui.grow(), height = 6)
+                        ui.label("Paused at {fmt_bytes(f.flushed_bytes)} ({pct}%)", size = 13, color = COL_AMBER)
+                    )
+                .done:
+                    if ul_cnt > 0:
+                        pct = int(ul_frac * 100.0)
+                        ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+                            ui.bar(ul_frac, color = COL_GREEN, width = ui.grow(), height = 6)
+                            ui.label("Saved · Seeding ({pct}%)", size = 13, color = COL_GREEN)
+                        )
+                    else:
+                        done_txt = "Saved · verified"
+                        when TARGET == "wasm":
+                            done_txt = if f.downloaded_once: "Downloaded · verified" else: "Ready to save · verified"
+                        ui.label(done_txt, size = 13, color = COL_GREEN)
+                .failed:
+                    ui.label("Error: {f.err_msg}", size = 13, color = COL_RED)
+        )
+
+        # Action buttons
+        ui.row(gap = 6, cross = .center, ():
+            match f.state:
+                .remote:
+                    if ui.button("Download", key = "dl_{f.id}"): start_download(idx, true)
+                .downloading:
+                    if ui.button("Pause", key = "pause_{f.id}"): pause_download(idx)
+                .paused:
+                    if ui.button("Resume", key = "res_{f.id}"): start_download(idx, true)
+                .done:
+                    btn_txt = "Save as"
+                    when TARGET == "wasm": btn_txt = "Download"
+                    if ui.button(btn_txt, key = "save_{f.id}"): trigger_save_file(idx)
+                .failed:
+                    if ui.button("Retry", key = "retry_{f.id}"): start_download(idx, true)
+                _: pass
+            if f.mine or app_mode == MODE_HOST:
+                if ui.button("×", key = "rm_{f.id}"): remove_file_by_id(f.id, true)
+        )
+    )
+
+draw_folder_area = (compact: bool, phone: bool, dragging: bool):
+    border_col = if dragging: COL_CYAN else: rgba(1, 1, 1, 0.10)
+    bg_col = if dragging: rgba(0.32, 0.72, 1.0, 0.10) else: rgba(0.06, 0.08, 0.12, 0.85)
+    ui.panel(width = ui.grow(), height = ui.grow(), pad = if compact: 10 else: 14, gap = 8, color = bg_col, border = ui.Border(border_col, thickness = if dragging: 2.0 else: 1.0), ():
+        if files.len() == 0:
+            # Clean empty-folder drop zone
+            ui.column(width = ui.grow(), height = ui.grow(), align = .center, cross = .center, gap = if compact: 8 else: 12, ():
+                ui.slot(width = ui.fixed(if compact: 72 else: 108), height = ui.fixed(if compact: 72 else: 108), (r: Rect):
+                    draw_folder_hero(r, dragging)
+                )
+                title = if dragging: "Release to share with everyone in the room" else: "Drop files here to share"
+                ui.label(title, size = if compact: 20 else: 24, color = if dragging: COL_CYAN else: WHITE)
+                if not dragging:
+                    ui.label("Streams straight peer-to-peer with no server limit — send photos, videos or multi-GB files.",
+                             size = if compact: 14 else: 16, color = hud_style.muted, wrap = true, align = .center, width = ui.fit(max = 560))
+                    if not compact:
+                        ui.label("Send the room link above to connect with others, or click + Add files.",
+                                 size = 14, color = hud_style.disabled, wrap = true, align = .center, width = ui.fit(max = 520))
+            )
+        else:
+            # File Explorer list
+            if dragging:
+                ui.row(width = ui.grow(), pad = ui.insets(12, 8, 12, 8), radius = 8, color = rgba(0.32, 0.72, 1.0, 0.18), border = ui.Border(COL_CYAN), align = .center, ():
+                    ui.label("Release to drop files into this shared folder", size = 16, color = COL_CYAN)
+                )
+            ui.scroll(key = "file_list", width = ui.grow(), height = ui.grow(), gap = 8, ():
+                # Loop by index backwards? Newest at top or chronological? Chronological (oldest first, newest appended) is classic explorer order!
+                # Copy length since remove_file_by_id can mutate files during button click
+                i = 0
+                loop i < files.len():
+                    before = files.len()
+                    draw_file_row(i, compact, phone)
+                    if files.len() == before: i += 1
+            )
+    )
+
+draw_footer = (compact: bool):
+    route = room_route_label()
+    when TARGET == "wasm":
+        storage = if io_storage_mode() == 1: "Disk streaming (OPFS)" else: "Browser storage"
+    else:
+        storage = "Saves to {native_save_dir()}"
+    hint = "Drop files anywhere to share"
+    if len(route) > 0: hint += "  ·  {route}"
+    hint += "  ·  {storage}"
+    ui.row(width = ui.grow(), gap = 10, cross = .center, ():
+        ui.label(hint, size = 13, color = hud_style.disabled)
+        ui.space(width = ui.grow())
+        if peers.len() > 0:
+            names = [loop p in peers: p.name]
+            ui.label("Connected: {join(names, ", ")}", size = 13, color = hud_style.muted)
+    )
+
+draw_toast = ():
+    if len(toast_text) == 0 or time() >= toast_until: return
+    bg = rgba(0.10, 0.14, 0.21, 0.96)
+    bd = ui.Border(rgba(0.32, 0.72, 1.0, 0.45))
+    ui.over(anchor = .bottom, at = .bottom, offset = vec2(0, -18), pad = ui.insets(16, 10, 16, 10), radius = 10, color = bg, border = bd, ():
+        ui.label(toast_text, size = 15, color = WHITE)
+    )
+
+# ---------------- main draw ----------------
+
+draw = ():
+    global app_mode, host_connected, host_last_heard, host_last_ping, host_peer, my_id, my_name
+    v = visible_rect()
+    draw_backdrop(v)
+
+    # Full-screen invite / joining screen (when opening ?room=CODE, ?invite=CODE, or manual Join / Code invite)
+    if invite.active():
+        if let c = invite.screen("File Drop", WEB_PAGE):
+            if c.inviter:
+                # Serverless code invite succeeded: we are the host
+                app_mode = MODE_HOST
+                my_id = 0
+                my_name = "Host"
+                on_guest_connected(c.peer)
+            else:
+                # Joined a host's room (or serverless invite); keep any files dropped while connecting
+                queued: SharedFile[]
+                loop f in files:
+                    if f.mine and not f.announced: queued.push(f)
+                loop mut f in files:
+                    if not (f.mine and not f.announced): cleanup_file_storage(f)
+                files.clear()
+                reset_session()
+                loop f in queued: files.push(f)
+                app_mode = MODE_GUEST
+                host_peer = c.peer
+                host_connected = false
+                host_last_heard = time()
+                host_last_ping = time()
+                send_hello(host_peer, 0, "Peer")
+                log_event("connected_host")
+        return
+    else if app_mode == MODE_INVITE:
+        # User clicked Back from the invite/join screen: return to hosting our own room
+        start_hosting()
+
+    # Responsive zoom (same approach as examples/layout.jo)
+    zoom = clamp(min(f64(v.w) / 1200.0, f64(v.h) / 760.0), 1.0, 1.75)
+    if f64(v.h) < 520.0 and not touch_device(): zoom = max(f64(v.h) / 520.0, 0.62)
+    w = f64(v.w) / zoom
+    h = f64(v.h) / zoom
+    phone = w < 620.0
+    compact = phone or h < 500.0
+    dragging = false
+    when TARGET == "wasm": dragging = io_dragging() == 1
+
+    push_transform()
+    scale(zoom, zoom)
+    ui.screen(key = "drop", pad = if compact: 10 else: 20, gap = if compact: 8 else: 12, ():
+        draw_header(compact, phone)
+        draw_toolbar(compact, phone)
+        draw_folder_area(compact, phone, dragging)
+        if not phone and h >= 440.0: draw_footer(compact)
+        draw_toast()
+    )
+    pop_transform()

@@ -549,6 +549,7 @@ GALLERY = [
     ("duel", "examples/duel/duel.jo", "Duel", "duel", ""),
     ("aces", "examples/aces/aces.jo", "Aces", "aces", ""),
     ("skybarons", "examples/skybarons/skybarons.jo", "Sky Barons", "", ""),
+    ("drop", "examples/drop/drop.jo", "File Drop", "drop", ""),
     ("arcade", "lib/new/arcade.jo", "sloppy new: arcade", "arcade", ""),
     ("platformer", "lib/new/platformer.jo", "sloppy new: platformer", "platformer", ""),
     ("firstperson", "lib/new/3d.jo", "sloppy new: 3d", "firstperson", ""),
@@ -574,6 +575,8 @@ GALLERY_NOTES = {
     "netpong": 'For two, anywhere: choose Invite a friend and send them the link it gives; they open it (on a phone too), and you paste back the code their game then shows. '
                'The two games connect straight to each other, with no server: this page, a computer running <code>sloppy run netpong.jo</code>, or both. '
                'On one network there is also the address way, and <a href="netpong/netpong_relay.py" download>netpong_relay.py</a> (Python).',
+    "drop": 'Open the page to get a room link; anyone who opens it connects straight over WebRTC (two or more at once). '
+            'Drop files of any size into the shared folder: multi-gigabyte transfers stream straight from disk into browser storage (OPFS) with progress, speed, pause/resume, CRC checks and optional automatic download.',
 }
 
 # a program's opening comment, as a sentence or two (its first paragraph, without the title)
