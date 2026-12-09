@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.46.0
+
 - Web: an empty upload (`set_instances` or `update_mesh` with an empty array, an empty uniform array) no longer uploads the rest of memory. WebGL2 reads a length of 0 with a memory view and an offset as "to the end of the view", so an empty array whose memory was reserved sent tens to hundreds of MB to the GPU: 100-600 ms stalls on a phone. A size of 0 is now said as a size, and empty sub-uploads and uniform arrays are not made.
 
 - Web builds: a stack overflow stops the program with "panic: stack overflow" (how much the call needed, how much of the stack was left) instead of writing over the program's globals. A web page keeps its structs and fixed-size arrays on a stack of its own in memory, below the heap, with the globals below it; nothing checked its end, so frames past it silently overwrote globals, the library's among them (Aegean Skies' situations crashed at start, `memory access out of bounds` or a panic inside a panic, and normal play came within 12 KB of it). Each function that takes stack now checks the room left first (a compare and a branch); a task's stack (64 KB, in the heap) is checked the same way.
