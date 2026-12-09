@@ -2560,6 +2560,13 @@ A web page holds its program as base64 text, which it decodes and compiles as it
 lets go; `sloppy build --target wasm --wasm-file` puts the program in `game.wasm` beside
 `game.html` instead, which the page compiles while it downloads (served over http: a page opened
 from disk may not fetch a file, and says so), for big games on a web site.
+A web page's program keeps its structs and fixed-size arrays on a stack of 8 MiB, as a native
+program's main thread has (a task's has 64 KB); temporaries that are never needed at the same
+time share it. A call that needs more than is left stops the program with "panic: stack
+overflow", saying how much it needed and how much was left. `sloppy build --target wasm
+--stack-report` lists the 20 functions with the largest frames (`--stack-report=N`: N of them),
+with their sizes and where they are declared: keep big data in arrays (`T[]`, on the heap) when
+one is too big.
 Screenshots, pressing keys at given frames and the other environment variables for running a
 game with no one at the keyboard are in [Testing a game](#testing-a-game) below.
 
@@ -2569,7 +2576,8 @@ sloppy watch file.jo      run it, and reload it while its files change
 sloppy --web file.jo      compile for the web and open it in the browser
 sloppy build file.jo      write the executable / .html (-o game.zip: the page as index.html in a
                           zip, ready to upload to itch.io; on Windows the .exe in one; --wasm-file:
-                          the page's program in a .wasm file beside it, for a web server)
+                          the page's program in a .wasm file beside it, for a web server;
+                          --stack-report[=N]: a web page's N (20) largest stack frames)
 sloppy test file.jo       run `test` blocks (sloppy test file.jo save: those with "save" in their names;
                           sloppy test dir, or sloppy test alone for .: those of each .jo file in it)
 sloppy new dir [kind]     a project to start from: dir/dir.jo (kind: game, arcade, pico, platformer, 3d, character, story, online, room, program, tui, server)

@@ -182,6 +182,13 @@ for t in tests:
         # tests/backtrace checks it)
         err = "".join(l for l in r.stderr.splitlines(True) if not l.startswith(("    in ", "    called from ", "    ...", "    (the ")))
         out += f"[exit {r.returncode}] {err}"
+    # (`# stderr: text` at the top: what a panic's message says, on every target, where the rest
+    # of it differs: a test named panic* compares only its output)
+    sm = re.search(r"^# stderr: (.*)$", head, re.M)
+    if sm and sm.group(1).strip() not in r.stderr:
+        print(f"FAIL {name}: its errors do not say {sm.group(1).strip()!r}\n{r.stderr[-2000:]}")
+        failed += 1
+        continue
     if expected is None:
         print(f"NEW  {name}:\n{out}")
         failed += 1

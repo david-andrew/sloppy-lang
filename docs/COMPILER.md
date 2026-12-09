@@ -44,6 +44,18 @@ Functions are compiled one at a time from the roots (`main`, top-level code, exp
 call queues its callee (`lf_of_inst`), so only what is used is compiled, the standard library
 included.
 
+WebAssembly keeps what a function holds in memory (its frame slots: structs, fixed-size arrays,
+anything whose address is taken) on a shadow stack of 8 MiB below the heap, with the program's
+globals below it. Each function with a frame checks the room left (globals `$sp - $sp_lim`)
+before it takes it, and calls the import `__wasm_stack_overflow` (`lib/web/runtime.js`: a panic
+that says so) when there is too little; a task's stack moves `$sp_lim` with it. In frames over
+1 KB, slots share memory when their contents are never needed at the same time (`wasm_frame`,
+from what `wasm_live`'s walk learns): a slot's range runs
+over every use of its address and of values worked out from it, over the whole outermost loop
+around them, and over the whole function when such a value may be kept (stored, returned, given
+to JavaScript or to a function whose summary, `w_keeps_of`, says it may keep that parameter).
+`sloppy build --target wasm --stack-report[=N]` lists the largest frames.
+
 ## State
 
 The compiler is a batch program: most state is global and lives for one compile.

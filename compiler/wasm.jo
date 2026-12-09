@@ -1,5 +1,9 @@
 # WebAssembly backend: IR -> wasm binary module, packaged into a self-contained HTML file.
 # Memory layout: [0,1024) unused | rodata | data (globals) | shadow stack (grows down) | heap
+# Each function that keeps anything in memory checks the stack's room first ($sp - $sp_lim, the
+# globals 0 and 1): past the stack's end are the globals (a task's stack: the heap), and a frame
+# too big for what is left stops the program with a stack overflow (the import
+# __wasm_stack_overflow, lib/web/runtime.js) instead of writing over them.
 
 use 'util.jo'
 use 'zip.jo'
@@ -11,7 +15,26 @@ use 'lower.jo'
 use 'x64.jo'
 
 const RO_BASE = 1024
-const STACK_SIZE = 1 << 20
+const STACK_SIZE = 8 << 20          # (as a native program's main thread has on Linux)
+
+# sloppy build --stack-report[=N]: the N largest frames are told (their sizes, names and places)
+stack_report = 0
+sr_size: int[]
+sr_name: str[]
+sr_pos: int[]
+
+wasm_stack_report = ():
+    n = sr_size.len()
+    order: int[]
+    loop i in [0..n): order.push(i)
+    order.sort((i: int): -sr_size[i] * n + i)
+    eprint("the largest stack frames (of {n} functions; the stack holds {STACK_SIZE >> 20} MiB):")
+    loop k in [0..min(stack_report, n)):
+        i = order[k]
+        if sr_size[i] == 0: break
+        where = ""
+        if sr_pos[i] > 0: where = "  {pos_str(ir_positions[sr_pos[i]])}"
+        eprint("  {sr_size[i]:>10,} bytes  {sr_name[i]}{where}")
 
 wfuncs: IrFn[]            # lowered functions, by lfunc index
 wf_present: bool[]
@@ -115,6 +138,8 @@ table_index: {int: int} = {}
 table_funcs: int[]
 data_base = 0
 stack_top = 0
+stack_lim = 0
+ovf_fn = 0                # the import __wasm_stack_overflow's function index
 
 tbl = (lf: int) -> int:
     if let i = table_index.get(lf): return i
@@ -667,6 +692,12 @@ wasm_live = (f: IrFn) -> (int[], int[]):
     loop_e: int[]
     kinds: int[]
     starts: int[]
+    if fr_on:
+        fr_eu.clear()
+        fr_ed.clear()
+        fr_rp.clear()
+        fr_rs.clear()
+        fr_rv.clear()
     loop pos in 0.. and ins in f.code:
         d = operands(ins)
         loop u in use_buf:
@@ -691,6 +722,18 @@ wasm_live = (f: IrFn) -> (int[], int[]):
             if k == int(Op.loop):
                 loop_s.push(st)
                 loop_e.push(pos)
+        if fr_on:
+            o = ins.op
+            if o == .slot or o == .zeroslots: fr_step(f, pos, ins, d, first)
+            else:
+                hit = false
+                loop u in use_buf:
+                    if fr_dv[u]: hit = true
+                # (an address only read or written through: nothing to follow; fr_step says the same)
+                if hit and o != .load and o != .copy and o != .zero and o != .memcpy and o != .memset and o != .vld and o != .vop and o != .if_ and o != .brif and o != .brtable and o != .assume:
+                    if o == .store or o == .vst:
+                        if fr_dv[int(ins.b)]: fr_esc[int(ins.b)] = true
+                    else: fr_step(f, pos, ins, d, first)
     ir = saved
     # loops in order of their start; a value live where a loop starts lives to its end
     nl = loop_s.len()
@@ -716,10 +759,333 @@ wasm_live = (f: IrFn) -> (int[], int[]):
         loop i < nl and ls[i] <= last[v]:
             if le[i] > last[v]: last[v] = le[i]
             i += 1
+    # (the loops in no other loop, for wasm_frame)
+    wl_top_s.clear()
+    wl_top_e.clear()
+    loop i in [0..nl):
+        if wl_top_e.len() > 0 and ls[i] < wl_top_e[wl_top_e.len() - 1]: continue
+        wl_top_s.push(ls[i])
+        wl_top_e.push(le[i])
     (first, last)
 
+# the loops of the function wasm_live last looked at that are in no other loop, in order: where
+# each starts and ends
+wl_top_s: int[]
+wl_top_e: int[]
+
+# the outermost loop around position p (an index into wl_top_s; -1: none)
+wl_top_at = (p: int) -> int:
+    lo = 0
+    hi = wl_top_s.len()
+    loop lo < hi:
+        mid = (lo + hi) / 2
+        if wl_top_s[mid] <= p: lo = mid + 1
+        else: hi = mid
+    if lo > 0 and wl_top_e[lo - 1] >= p: return lo - 1
+    -1
+
+# ---------------- frames: slots that share memory ----------------
+# Which of the addresses into memory a function is given it may keep past the call (bit k:
+# parameter k; bit 63: those after it): a value worked out from it (copied, offset, selected) is
+# stored into memory, returned, made a float, or given to an import (JavaScript), to C, to a
+# function value or to a function that may keep it there. Worked out for the parameters asked
+# about (those given addresses), when first asked; a
+# parameter asked about while it is being worked out (a recursion) may be kept.
+w_known: int[]            # by lfunc: the parameters worked out
+w_keeps: int[]            # ... those of them it may keep
+w_busy: int[]             # ... those being worked out
+
+w_bit = (k: int) -> int: 1 << min(k, 63)
+
+# f can keep nothing it is given (a quick look, without following values): it calls nothing,
+# stores no integer, gives back no integer, and makes none a float or a vector
+w_plain = (f: IrFn) -> bool:
+    if f.ret == VI: return false
+    loop ins in f.code:
+        o = ins.op
+        if o == .call or o == .calli or o == .callc or o == .syscall or o == .intr or o == .i2f or o == .u2f or o == .bits2f or o == .vsplat: return false
+        if (o == .store or o == .vst) and int(f.vtypes[int(ins.b)]) == VI: return false
+    true
+
+# which of the parameters in want lfunc lf may keep
+w_keeps_of = (lf: int, want: int) -> int:
+    global ir
+    if lf >= wf_present.len() or not wf_present[lf] or is_import(lf): return want
+    if w_busy[lf] & want != 0: return want
+    need = want & ~w_known[lf]
+    if need == 0: return w_keeps[lf] & want
+    f = wfuncs[lf]
+    if w_known[lf] == 0 and w_plain(f):
+        w_known[lf] = -1
+        return 0
+    w_busy[lf] = w_busy[lf] | need
+    saved = ir
+    ir = f                    # (for operands; a call below puts it back as it found it)
+    nv = f.vtypes.len()
+    dm = fill(0, nv)          # (the parameters asked about a value may be worked out from)
+    loop p in [0..f.nparams):
+        if int(f.vtypes[p]) == VI: dm[p] = w_bit(p) & need
+    keep = 0
+    loop true:
+        seen = fill(false, nv)
+        again = false
+        loop ins in f.code:
+            o = ins.op
+            if o == .slot or o == .zeroslots: continue
+            d = operands(ins)
+            # (seen: used, so again when what it may be worked out from grows later)
+            m = 0
+            loop u in use_buf:
+                m = m | dm[u]
+                seen[u] = true
+            if m == 0: continue
+            if o == .load or o == .vld or o == .copy or o == .zero or o == .memcpy or o == .memset or o == .vop or o == .if_ or o == .brif or o == .brtable or o == .assume: continue
+            if o == .store or o == .vst:
+                keep = keep | dm[int(ins.b)]
+                continue
+            if o == .call:
+                cw = 0
+                loop k in [0..int(ins.b)):
+                    if dm[int(f.args[int(ins.a) + k])] != 0: cw = cw | w_bit(k)
+                km = w_keeps_of(int(ins.imm), cw)
+                loop k in [0..int(ins.b)):
+                    u = int(f.args[int(ins.a) + k])
+                    if km & w_bit(k) != 0: keep = keep | dm[u]
+                continue
+            if o == .ret and f.ret < 0: continue          # (a = 0: no value)
+            if d < 0 or o == .ret or o == .calli or o == .callc or o == .syscall or o == .intr or int(f.vtypes[d]) != VI:
+                keep = keep | m
+                continue
+            if dm[d] | m != dm[d]:
+                dm[d] = dm[d] | m
+                if seen[d]: again = true
+        if not again: break
+    ir = saved
+    w_busy[lf] = w_busy[lf] & ~need
+    w_known[lf] = w_known[lf] | need
+    w_keeps[lf] = w_keeps[lf] | keep
+    keep & want
+
+# frames up to this size keep each slot apart (sharing would save little, and the analysis costs)
+const SHARE_MIN = 1024
+
+# what wasm_live's walk learns for wasm_frame (with fr_on): where slots are named and which values
+# hold their addresses
+fr_on = false
+fr_dv: bool[]             # (may hold an address in a slot)
+fr_esc: bool[]            # (... and may be kept where it cannot be followed)
+fr_eu: int[]              # (a value worked out from fr_eu[k] is in fr_ed[k])
+fr_ed: int[]
+fr_rp: int[]              # (slot fr_rs[k] is named at fr_rp[k], its address given to fr_rv[k]; -1: zeroslots)
+fr_rs: int[]
+fr_rv: int[]
+fr_again = false          # (a value that appeared before was found to hold an address: again)
+
+# ins, at pos, after operands(ins) (d: what it defines; use_buf: what it uses; first: where each
+# value first appeared, this one included)
+fr_step = (f: IrFn, pos: int, ins: Ins, d: int, first: int[]):
+    global fr_again
+    o = ins.op
+    if o == .slot:
+        if not fr_dv[d]:
+            fr_dv[d] = true
+            if first[d] < pos: fr_again = true
+        fr_rp.push(pos)
+        fr_rs.push(int(ins.a))
+        fr_rv.push(d)
+        return
+    if o == .zeroslots:
+        loop k in [0..int(ins.b)):
+            item = int(f.args[int(ins.a) + k])
+            if item & 1 == 0:
+                fr_rp.push(pos)
+                fr_rs.push(item >> 1)
+                fr_rv.push(-1)
+        return
+    # (the memory at the address read or written)
+    if o == .load or o == .vld or o == .copy or o == .zero or o == .memcpy or o == .memset or o == .vop or o == .if_ or o == .brif or o == .brtable or o == .assume: return
+    if o == .store or o == .vst:
+        if fr_dv[int(ins.b)]: fr_esc[int(ins.b)] = true
+        return
+    if o == .call:
+        cw = 0
+        loop k in [0..int(ins.b)):
+            if fr_dv[int(f.args[int(ins.a) + k])]: cw = cw | w_bit(k)
+        km = w_keeps_of(int(ins.imm), cw)          # (use_buf is not wanted after this)
+        loop k in [0..int(ins.b)):
+            u = int(f.args[int(ins.a) + k])
+            if fr_dv[u] and km & w_bit(k) != 0: fr_esc[u] = true
+        return
+    if o == .ret and f.ret < 0: return          # (a = 0: no value)
+    if d < 0 or o == .ret or o == .calli or o == .callc or o == .syscall or o == .intr or int(f.vtypes[d]) != VI:
+        loop u in use_buf:
+            if fr_dv[u]: fr_esc[u] = true
+        return
+    loop u in use_buf:
+        if fr_dv[u]:
+            fr_eu.push(u)
+            fr_ed.push(d)
+    if not fr_dv[d]:
+        fr_dv[d] = true
+        if first[d] < pos: fr_again = true
+
+# one slot after another: slot_offs, and the frame's size
+wasm_frame_plain = (f: IrFn) -> int:
+    global slot_offs
+    ns = f.slot_size.len()
+    slot_offs = fill(0, ns)
+    off = 0
+    loop s in [0..ns):
+        off = align_up(off, int(f.slot_align[s]))
+        slot_offs[s] = off
+        off += int(f.slot_size[s])
+    align_up(off, 16)
+
+# A frame's layout, from what wasm_live's walk learned (fr_on): each slot's offset (slot_offs) and
+# the frame's size. Slots whose contents are never needed at the same time share memory, as values
+# share locals. A slot is in use from the first to the last place where its address, or any value
+# worked out from it (copied, offset, selected), is used (wasm_live's ranges); then over the whole
+# of the outermost loop around those places (its contents may be wanted in the next time round);
+# and in the whole function when such a value may be kept where it cannot be followed (stored into
+# memory, returned, given to a function that may keep it, w_keeps_of, ...). A function given an
+# address otherwise uses the memory only while it runs, and gives back no address in it. Those in
+# use throughout go first, one after another; the others above them, in order of their start,
+# each at the lowest offset clear of those still in use.
+wasm_frame = (f: IrFn, first0: int[], last0: int[], seq: int) -> int:
+    global fr_again, slot_offs
+    ns = f.slot_size.len()
+    nv = f.vtypes.len()
+    first = first0
+    last = last0
+    # (found more in a loop than looked for: again, until nothing more is)
+    loop fr_again:
+        fr_again = false
+        first, last = wasm_live(f)
+    esc = fr_esc
+    eu = fr_eu
+    ed = fr_ed
+    rp = fr_rp
+    rs = fr_rs
+    rv = fr_rv
+    # each value's range takes in the ranges of those worked out from it (the values holding
+    # addresses: those slot instructions give them, and those worked out from them)
+    rlo = fill(INF_POS, nv)
+    rhi = fill(-1, nv)
+    loop v in rv:
+        if v >= 0 and last[v] >= 0:
+            rlo[v] = first[v]
+            rhi[v] = last[v]
+    loop v in ed:
+        if last[v] >= 0:
+            rlo[v] = first[v]
+            rhi[v] = last[v]
+    # (from the last edge back, mostly once: again only when a value was read before it grew)
+    read = fill(false, nv)
+    changed = true
+    loop changed:
+        changed = false
+        k = eu.len() - 1
+        loop k >= 0:
+            u = eu[k]
+            d = ed[k]
+            read[d] = true
+            if rlo[d] < rlo[u]:
+                rlo[u] = rlo[d]
+                if read[u]: changed = true
+            if rhi[d] > rhi[u]:
+                rhi[u] = rhi[d]
+                if read[u]: changed = true
+            if esc[d] and not esc[u]:
+                esc[u] = true
+                if read[u]: changed = true
+            k -= 1
+    slo = fill(INF_POS, ns)
+    shi = fill(-1, ns)
+    whole = fill(false, ns)
+    loop k in [0..rp.len()):
+        s = rs[k]
+        lo = rp[k]
+        hi = lo
+        v = rv[k]
+        if v >= 0:
+            if esc[v]: whole[s] = true
+            if rlo[v] < lo: lo = rlo[v]
+            if rhi[v] > hi: hi = rhi[v]
+        if lo < slo[s]: slo[s] = lo
+        if hi > shi[s]: shi[s] = hi
+    order: int[]
+    loop s in [0..ns):
+        if shi[s] < 0 or f.slot_size[s] <= 0: continue
+        if whole[s]:
+            slo[s] = -1
+            shi[s] = INF_POS
+        else:
+            t = wl_top_at(slo[s])
+            if t >= 0: slo[s] = wl_top_s[t]
+            t = wl_top_at(shi[s])
+            if t >= 0: shi[s] = wl_top_e[t]
+        order.push((slo[s] + 1) * ns + s)
+    # (by start, then number)
+    order.sort()
+    loop i in [0..order.len()): order[i] = order[i] % ns
+    # those in use throughout first, one after another; then the others above them, in order of
+    # their start, each at the lowest offset clear of those still in use (ao: in order of offset)
+    offs = fill(0, ns)
+    ao: int[]
+    ae: int[]
+    ah: int[]
+    top = 0
+    loop s in order:
+        if not whole[s]: break
+        o = align_up(top, int(f.slot_align[s]))
+        offs[s] = o
+        top = o + int(f.slot_size[s])
+    base = top
+    loop s in order:
+        if whole[s]: continue
+        lo = slo[s]
+        al = int(f.slot_align[s])
+        sz = int(f.slot_size[s])
+        # (those no longer in use, ah[k] < lo, are passed over, and dropped once they are most)
+        at = base
+        k = 0
+        dead = 0
+        loop k < ao.len():
+            if ah[k] < lo:
+                dead += 1
+            else:
+                if align_up(at, al) + sz <= ao[k]: break
+                if ae[k] > at: at = ae[k]
+            k += 1
+        o = align_up(at, al)
+        loop k > 0 and ao[k - 1] > o: k -= 1
+        if dead * 2 > ao.len():
+            j = 0
+            nk = -1
+            loop i in [0..ao.len()):
+                if i == k: nk = j
+                if ah[i] >= lo:
+                    ao[j] = ao[i]
+                    ae[j] = ae[i]
+                    ah[j] = ah[i]
+                    j += 1
+            if nk < 0: nk = j
+            k = nk
+            ao.truncate(j)
+            ae.truncate(j)
+            ah.truncate(j)
+        ao.insert(k, o)
+        ae.insert(k, o + sz)
+        ah.insert(k, shi[s])
+        offs[s] = o
+        if o + sz > top: top = o + sz
+    top = align_up(top, 16)
+    if top >= seq: return seq
+    slot_offs = offs
+    top
+
 wasm_body = (f: IrFn) -> u8[]:
-    global cur_frame, cur_wf, fp_local, loc_of, slot_offs, w_sites, wb
+    global cur_frame, cur_wf, fp_local, fr_again, fr_dv, fr_esc, fr_on, loc_of, slot_offs, w_sites, wb
     cur_wf = f
     wb = []
     w_sites = []
@@ -729,6 +1095,13 @@ wasm_body = (f: IrFn) -> u8[]:
     # not live at the same time (as registers are shared on x86-64: engines give every local a
     # stack slot, and big frames make deep recursion run out of stack)
     loop p in [0..f.nparams): loc_of[p] = p
+    # (the walk also learns what wasm_frame wants, when the frame is big enough to share)
+    seq = wasm_frame_plain(f)
+    fr_on = seq > SHARE_MIN and f.slot_size.len() > 1 and f.ccalls.len() == 0
+    if fr_on:
+        fr_dv = fill(false, nv)
+        fr_esc = fill(false, nv)
+        fr_again = false
     first, last = wasm_live(f)
     order: int[]
     loop v in [f.nparams..nv):
@@ -771,19 +1144,30 @@ wasm_body = (f: IrFn) -> u8[]:
     next += 1
     groups.push((1, WT_I32))
     # frame
-    slot_offs = fill(0, f.slot_size.len())
-    off = 0
-    loop s in [0..f.slot_size.len()):
-        al = int(f.slot_align[s])
-        off = align_up(off, al)
-        slot_offs[s] = off
-        off += int(f.slot_size[s])
-    cur_frame = align_up(off, 16)
+    cur_frame = seq
+    if fr_on:
+        cur_frame = wasm_frame(f, first, last, seq)
+        fr_on = false
+    if stack_report > 0:
+        sr_size.push(cur_frame)
+        sr_name.push(sym_name(f.name))
+        sr_pos.push(f.decl_pos)
     uleb(wb, groups.len())
     loop g in groups:
         uleb(wb, g.0)
         wb.push(u8(g.1))
     if cur_frame > 0:
+        # (room for the frame: $sp - $sp_lim, unsigned, at least its size)
+        op(0x23); uleb(wb, 0)           # global.get $sp
+        op(0x23); uleb(wb, 1)           # global.get $sp_lim
+        op(0x6B)                        # i32.sub
+        i32c(cur_frame)
+        op(0x49)                        # i32.lt_u
+        op(0x04); op(0x40)              # if
+        i32c(cur_frame)
+        op(0x10); uleb(wb, ovf_fn)      # call __wasm_stack_overflow (it throws)
+        op(0x00)                        # unreachable
+        op(0x0B)                        # end
         op(0x23)
         uleb(wb, 0)          # global.get $sp
         i32c(cur_frame)
@@ -800,7 +1184,7 @@ wasm_body = (f: IrFn) -> u8[]:
 
 # ---------------- module ----------------
 wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
-    global data_base, stack_top, wfn_index
+    global data_base, ovf_fn, stack_lim, stack_top, w_busy, w_keeps, w_known, wfn_index
     nf = lfuncs.len()
     wfn_index = fill(-1, nf)
     imports: int[]
@@ -812,6 +1196,9 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
     loop lf in imports:
         wfn_index[lf] = k
         k += 1
+    ovf_fn = k
+    ovf_sig = sig_index([WT_I32], [])
+    k += 1
     loop lf in defined:
         wfn_index[lf] = k
         k += 1
@@ -822,8 +1209,12 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
         if len(wfuncs[lf].export_name) > 0: exp_lfs.push(lf)
     adapter_base = start_index + 1
     data_base = align_up(RO_BASE + rodata.len(), 16)
-    stack_top = align_up(data_base + data_size + STACK_SIZE, 16)
+    stack_lim = align_up(data_base + data_size, 16)
+    stack_top = stack_lim + STACK_SIZE
     pages = (stack_top + 65535) / 65536 + 1
+    w_known = fill(0, lfuncs.len())
+    w_keeps = fill(0, lfuncs.len())
+    w_busy = fill(0, lfuncs.len())
     # bodies (this also registers table entries and signatures)
     bodies: u8[][]
     body_sites: int[][]
@@ -832,6 +1223,7 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
         bodies.push(wasm_body(wfuncs[lf]))
         body_sites.push(w_sites)
         body_names.push(sym_name(wfuncs[lf].name))
+    if stack_report > 0: wasm_stack_report()
     # entry function: initializers then main
     eb: u8[] = [0]
     if main_code: eb = [1, 1, 0x7E]          # (a local: main's result)
@@ -902,12 +1294,16 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
     section(out, 1, s)
     # imports
     s = []
-    uleb(s, imports.len())
+    uleb(s, imports.len() + 1)
     loop i in 0.. and lf in imports:
         wstr(s, "env")
         wstr(s, name_of(int(nodes[int(fns[lfuncs[lf].inst].decl)].name)))
         s.push(0)
         uleb(s, sigs[i])
+    wstr(s, "env")
+    wstr(s, "__wasm_stack_overflow")
+    s.push(0)
+    uleb(s, ovf_sig)
     section(out, 2, s)
     # functions
     s = []
@@ -924,9 +1320,14 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
     s = [1, 0]
     uleb(s, pages)
     section(out, 5, s)
-    # globals: $sp
-    s = [1, WT_I32, 1, 0x41]
+    # globals: $sp, $sp_lim (the end of the stack in use: lib/web/runtime.js moves both for tasks)
+    s = [2, WT_I32, 1, 0x41]
     sleb(s, stack_top)
+    s.push(0x0B)
+    s.push(WT_I32)
+    s.push(1)
+    s.push(0x41)
+    sleb(s, stack_lim)
     s.push(0x0B)
     section(out, 6, s)
     # exports
@@ -934,7 +1335,7 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
     exports: (str, int)[]
     exports.push(("__start", start_index))
     loop i in 0.. and lf in exp_lfs: exports.push((wfuncs[lf].export_name, adapter_base + i))
-    uleb(s, exports.len() + 3)
+    uleb(s, exports.len() + 4)
     wstr(s, "memory")
     s.push(2)
     uleb(s, 0)
@@ -945,6 +1346,9 @@ wasm_module = (inits: int[], main_lf: int, frame_lf: int) -> u8[]:
     wstr(s, "__sp")
     s.push(3)
     uleb(s, 0)
+    wstr(s, "__sp_lim")
+    s.push(3)
+    uleb(s, 1)
     loop e in exports:
         wstr(s, e.0)
         s.push(0)

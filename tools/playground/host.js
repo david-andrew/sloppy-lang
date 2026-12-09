@@ -81,6 +81,7 @@ const sloppyHost = (() => {
       __wasm_ws_close: (id, code, p, n) => { const s = sockets[Number(id)]; if (s) s.ws.close(); },
       __wasm_ws_why: (id, out, cap) => 0n,
       __wasm_exit: (code) => { throw new Exit(Number(code)); },
+      __wasm_stack_overflow: (need) => { log += "internal compiler error: stack overflow (a frame of " + need + " bytes)\n"; throw new Exit(101); },
       __wasm_now_at: (p) => { new Float64Array(mem.buffer)[p >> 3] = performance.now(); },
       __wasm_grow: (n) => BigInt(mem.grow(Number(n))),
       __wasm_env: (np, nn, op, cap) => {

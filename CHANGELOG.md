@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Web builds: a stack overflow stops the program with "panic: stack overflow" (how much the call needed, how much of the stack was left) instead of writing over the program's globals. A web page keeps its structs and fixed-size arrays on a stack of its own in memory, below the heap, with the globals below it; nothing checked its end, so frames past it silently overwrote globals, the library's among them (Aegean Skies' situations crashed at start, `memory access out of bounds` or a panic inside a panic, and normal play came within 12 KB of it). Each function that takes stack now checks the room left first (a compare and a branch); a task's stack (64 KB, in the heap) is checked the same way.
+- Web builds: struct temporaries that are never needed at the same time share their function's frame, as values share locals: a slot is in use from the first to the last use of its address and of anything worked out from it, over the whole of any loop around those, and for the whole function when its address may be kept (stored, returned, given to JavaScript, or to a function that may keep it, which is worked out from that function's code). Frames over 1 KB are laid out so. Aegean Skies' release build: `init_aegean` 517,376 bytes to 99,488, `update_frame` 254,960 to 33,200, `load_scenario` 166,224 to 35,568, `build_scenario` 113,424 to 32,416, `build_hand` 151,520 to 73,936.
+- Web builds: the stack is 8 MiB, as a native program's main thread has (it was 1 MiB).
+- `sloppy build --target wasm --stack-report` lists the 20 largest stack frames (`--stack-report=N`: N), with their sizes and where their functions are declared.
+
 ## 0.45.2
 
 - The compiler could crash while lexing ("memory access at 0x...800000 in lex, called from parse_string_token"): for each bracket or operator it read the two bytes after it unchecked, and a string interpolation's expression is lexed as a string of its own, so `"{f(x)}"` read a byte past that string's terminating 0. That crashed only when the string's block ended the allocator's 8 MB chunk, which depends on all that was compiled before (Aegean Skies hit it on one branch, on GitHub's runners). The lexer now reads no byte past the source's end, in strings and character codes too. Compile time +0.15% at most.
