@@ -2561,9 +2561,9 @@ lets go; `sloppy build --target wasm --wasm-file` puts the program in `game.wasm
 `game.html` instead, which the page compiles while it downloads (served over http: a page opened
 from disk may not fetch a file, and says so), for big games on a web site.
 A web page's program keeps its structs and fixed-size arrays on a stack of 8 MiB, as a native
-program's main thread has (a task's has 64 KB); temporaries that are never needed at the same
-time share it. A call that needs more than is left stops the program with "panic: stack
-overflow", saying how much it needed and how much was left. `sloppy build --target wasm
+program's main thread has (a task's has 64 KB); temporaries that are never needed at the same time
+share it in `--release` builds. A call that needs more than is left stops the program with "panic:
+stack overflow", saying how much it needed and how much was left. `sloppy build --target wasm
 --stack-report` lists the 20 functions with the largest frames (`--stack-report=N`: N of them),
 with their sizes and where they are declared: keep big data in arrays (`T[]`, on the heap) when
 one is too big.

@@ -79,6 +79,9 @@ for t in tests:
         continue
     if target == "wasm" and "# requires: native" in head:
         continue
+    # (`# requires: release`: what only --release builds do, a web page's frames sharing memory)
+    if not release and "# requires: release" in head:
+        continue
     # (`# requires: unix`: signals, a shell's commands)
     if (target in ("wasm", "windows") or on_windows) and "# requires: unix" in head:
         continue
