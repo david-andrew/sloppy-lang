@@ -186,8 +186,10 @@ for t in tests:
         err = "".join(l for l in r.stderr.splitlines(True) if not l.startswith(("    in ", "    called from ", "    ...", "    (the ")))
         out += f"[exit {r.returncode}] {err}"
     # (`# stderr: text` at the top: what a panic's message says, on every target, where the rest
-    # of it differs: a test named panic* compares only its output)
-    sm = re.search(r"^# stderr: (.*)$", head, re.M)
+    # of it differs: a test named panic* compares only its output; `# stderr wasm: text`, on web
+    # builds only: native builds of arm64, macOS and Windows say a stack overflow is a bad memory
+    # access)
+    sm = re.search(r"^# stderr: (.*)$", head, re.M) or (re.search(r"^# stderr wasm: (.*)$", head, re.M) if target == "wasm" else None)
     if sm and sm.group(1).strip() not in r.stderr:
         print(f"FAIL {name}: its errors do not say {sm.group(1).strip()!r}\n{r.stderr[-2000:]}")
         failed += 1
