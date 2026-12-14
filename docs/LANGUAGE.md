@@ -1542,6 +1542,10 @@ else:
 sloppy.env.js_report = (p, n, score) => console.log(sloppy.text(p, n), Number(score));
 ```
 
+The program starts once its module has come and every promise given to `sloppy.beforeRun` from
+that file is done: `sloppy.beforeRun(fetch("level1.bin").then(...))` holds the start until a
+file the game needs first has arrived.
+
 **A web page's head and files.** The build block's `head` file goes into the page's `<head>`,
 after the title (the build block's `name`), as it is written: a description, the tags link
 previews read (Open Graph, Twitter), icons, a manifest, a theme color. A head with its own icon

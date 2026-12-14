@@ -6,7 +6,8 @@
 //     download), and a page opened from disk says what to do instead; a download cut off (a
 //     phone's connection dropping) is tried again, from the third try on going on from where it
 //     stopped, and given up after 6 tries that bring nothing (the page's own overlay can show the
-//     error and offer to try again); a 404 is not tried again
+//     error and offer to try again, from the bytes kept); a 404 is not tried again; the program
+//     starts once sloppy.beforeRun's promises are done
 //  2. tests/web/busy.jo, a frame of a game (shapes, text, sound playing): the runtime makes no
 //     typed array, view, copy, TextDecoder or TextEncoder, media query or gamepad list per frame
 //     (a view of wasm memory per call, a copy per chunk of sound, ... once were), and its sampled
@@ -129,9 +130,9 @@ const dropped = (q, r, how, f) => {
   const head = { "content-type": "application/wasm", "accept-ranges": "bytes", "content-length": body.length - from };
   if (range) head["content-range"] = `bytes ${from}-${body.length - 1}/${body.length}`;
   r.writeHead(range ? 206 : 200, head);
-  // (once: the first download stops after 2 MB; always: each stops 3 MB in; dead: each at once,
-  // until drops.how is "" again)
-  const cut = how === "once" ? (drops.requests.length === 1 ? 2e6 : Infinity) : how === "always" ? 3e6 : drops.how === "dead" ? 0 : Infinity;
+  // (once: the first download stops after 2 MB; always: each stops 3 MB in; dead: the first range
+  // brings 3 MB, the rest nothing, until drops.how is "" again)
+  const cut = how === "once" ? (drops.requests.length === 1 ? 2e6 : Infinity) : how === "always" ? 3e6 : drops.how === "dead" ? (drops.requests.length === 3 ? 3e6 : 0) : Infinity;
   if (cut >= body.length - from) { r.end(body.subarray(from)); return; }
   r.write(body.subarray(from, from + cut), () => r.socket.destroy());
 };
@@ -286,13 +287,19 @@ const overlay = `addEventListener("sloppy:error", (e) => { e.preventDefault(); w
   addEventListener("sloppy:loading", (e) => { (window.__states = window.__states || []).push(e.detail.state); });`;
 await browse(http + "/drop/dead/big.html", async (c) => {
   const stop = await c.ev("window.__stop || ''"), shown = await c.ev("document.getElementById('log').textContent");
-  expect("--wasm-file: a download that never comes is given up after 6 tries, the error the page's own to show", /could not download big\.wasm: the connection kept failing/.test(stop) && drops.requests.length === 6 && shown === "" && (await c.ev("window.__states.join()")) === "retrying,retrying,retrying,retrying,retrying",
+  expect("--wasm-file: a download that stops coming is given up after 6 tries that bring nothing, the error the page's own to show", /could not download big\.wasm: the connection kept failing/.test(stop) && drops.requests.length === 9 && shown === "" && (await c.ev("window.__states.join()")) === "retrying,".repeat(7) + "retrying",
     `${drops.requests.length} requests, ${(await c.ev("window.__states.join()"))}; #log "${shown.slice(0, 200)}"; ${stop.slice(0, 120)}`);
   drops.how = "";
-  await c.ev("window.__retry()");
+  const before = drops.requests.length;
+  await c.ev("sloppy.beforeRun(new Promise((go) => { window.__go = go; })); window.__retry()");
+  for (let t = 0; t < 100 && drops.requests.length === before; t++) await sleep(100);
+  await sleep(3000);
+  const held = await c.ev("window.__ttf");
+  expect("--wasm-file: its retry() goes on from the bytes kept", drops.requests[before] === 3e6, `retried from ${drops.requests[before]}`);
+  await c.ev("window.__go()");
   let ttf = 0;
   for (let t = 0; t < 200 && !ttf; t++) { await sleep(100); ttf = await c.ev("window.__ttf"); }
-  expect("--wasm-file: and its retry() loads it once the connection is back", ttf > 0, ttf ? `first frame at ${ttf.toFixed(0)} ms` : "no frame");
+  expect("--wasm-file: and loads it once the connection is back, starting once sloppy.beforeRun's promise is done", !held && ttf > 0, (held ? "started before: " : "") + (ttf ? `first frame at ${ttf.toFixed(0)} ms` : "no frame"));
 }, overlay);
 drops.requests = [];
 drops.how = "dead";

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Web: `retry()` on a `sloppy:error` for a download given up (and #log's "try again") goes on from the bytes kept instead of starting again from nothing.
+- Web: `sloppy.beforeRun(promise)` in a build's `js` file holds the program's start until the promise is done (a file the game needs first, fetched beside the module).
+
 ## 0.47.0
 
 - Web: a `--wasm-file` page rides out a dropped connection. A download that failed was tried once more at once, from the start, so a phone whose connection dropped twice (a tower handoff, a tunnel; Aegean Skies' 41 MB module on 5G) got only "error: AbortError: The operation was aborted." Now a failed download is tried again once the page is visible and online, after a wait growing from 1 to 8 seconds; from the third try on it goes on from the byte it stopped at (a Range request); it gives up after 6 tries in a row that bring no new bytes (30 in all), and at once on a 4xx status (but 408 and 429) or a file that is not a module. "loading…" says when it is waiting or trying again, and `sloppy:loading` events tell a page's own overlay.

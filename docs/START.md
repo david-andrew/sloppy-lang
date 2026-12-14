@@ -150,7 +150,8 @@ A panic or a load error is written to the page's `#log` element; when the module
 downloaded, `#log` has a "try again" button. A page with its own overlay over the game (a loading
 screen, say) can show them itself: `window.addEventListener("sloppy:error", (e) => {
 e.preventDefault(); show(e.detail, e.retry) })`, the event's `detail` being the error's text and
-`retry` a function that loads the module again (`null` when trying again would not help);
+`retry` a function that goes on downloading the module from the bytes kept (`null` when trying
+again would not help);
 `preventDefault()` keeps `#log` hidden. While a download is tried again, `sloppy:loading` events
 say so: their `detail` is `{state, tries, loaded, total}`, the state `"waiting"` (for the page
 to be visible and online) or `"retrying"` (`loaded` of `total` bytes kept, from the third try).
