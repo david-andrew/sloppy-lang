@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.47.1
+
 - Web: `retry()` on a `sloppy:error` for a download given up (and #log's "try again") goes on from the bytes kept instead of starting again from nothing.
 - Web: `sloppy.beforeRun(promise)` in a build's `js` file holds the program's start until the promise is done (a file the game needs first, fetched beside the module).
 
