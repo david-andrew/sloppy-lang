@@ -28,7 +28,7 @@ a `GpuBuffer` reaches a helper function as one parameter per field. In shader co
 struct can be passed, read, and named once (`m = u.material`), but not changed or copied
 into another (a compile error says so); webglbudget.py fails on any struct holding a sampler.
 On a page, errors are also sent as a `sloppy:error` event on `window` (its `detail` the text)
-for a page whose own overlay hides the `#log` element.
+for a page whose own overlay hides the `#log` element ([Start](START.md) has more).
 
 ## The five renderers
 

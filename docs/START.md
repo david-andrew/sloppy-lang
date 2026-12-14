@@ -140,10 +140,20 @@ server (`-o game.zip --wasm-file` zips both, for itch.io). Browsers do not let a
 from disk load a file beside it, so that page needs a web server (`python3 -m http.server` in its
 folder, to try it); without `--wasm-file` the page is one file that works anywhere.
 
-A panic or a load error is written to the page's `#log` element. A page with its own overlay
-over the game (a loading screen, say) can hear of it too:
-`window.addEventListener("sloppy:error", (e) => show(e.detail))`, the event's `detail` being the
-error's text.
+A `--wasm-file` page rides out a dropped connection (a phone changing towers, a tunnel): a
+download that fails is tried again once the page is visible and online, after a wait that grows
+to 8 seconds, and from the third try on goes on from the byte it stopped at (the server must
+answer Range requests, as GitHub Pages does). It gives up after 6 tries in a row that
+bring nothing, and at once on a 404 or a file that is not a module.
+
+A panic or a load error is written to the page's `#log` element; when the module could not be
+downloaded, `#log` has a "try again" button. A page with its own overlay over the game (a loading
+screen, say) can show them itself: `window.addEventListener("sloppy:error", (e) => {
+e.preventDefault(); show(e.detail, e.retry) })`, the event's `detail` being the error's text and
+`retry` a function that loads the module again (`null` when trying again would not help);
+`preventDefault()` keeps `#log` hidden. While a download is tried again, `sloppy:loading` events
+say so: their `detail` is `{state, tries, loaded, total}`, the state `"waiting"` (for the page
+to be visible and online) or `"retrying"` (`loaded` of `total` bytes kept, from the third try).
 
 Pause when `window_focused()` is false: the player clicked outside the page's frame (`sloppy
 new` makes games that do). The page takes the keyboard as it loads.

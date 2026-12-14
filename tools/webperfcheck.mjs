@@ -3,7 +3,10 @@
 //  1. a big module (a 16 MB file embedded): the single page starts and keeps neither its base64
 //     text nor the bytes (a 20 MB module once left ~70 MB of JavaScript heap behind); built with
 //     --wasm-file, the page and module.wasm beside it start over http (compiled while they
-//     download), and a page opened from disk says what to do instead
+//     download), and a page opened from disk says what to do instead; a download cut off (a
+//     phone's connection dropping) is tried again, from the third try on going on from where it
+//     stopped, and given up after 6 tries that bring nothing (the page's own overlay can show the
+//     error and offer to try again); a 404 is not tried again
 //  2. tests/web/busy.jo, a frame of a game (shapes, text, sound playing): the runtime makes no
 //     typed array, view, copy, TextDecoder or TextEncoder, media query or gamepad list per frame
 //     (a view of wasm memory per call, a copy per chunk of sound, ... once were), and its sampled
@@ -114,8 +117,29 @@ if (!chrome) {
 // ---- in the browser ----
 // (under /iso/: the same files with the headers that make a page cross-origin isolated, so that
 // it may have SharedArrayBuffer)
+// (under /drop/<how>/: the split page, its module's download cut off as a phone's connection
+// drops; ranges are served as GitHub Pages serves them)
+const drops = { requests: [], how: "" };
+const dropped = (q, r, how, f) => {
+  const body = readFileSync(f);
+  const range = /^bytes=(\d+)-$/.exec(q.headers.range || "");
+  const from = range ? Number(range[1]) : 0;
+  drops.requests.push(from);
+  if (how === "gone") { r.writeHead(404); r.end(); return; }
+  const head = { "content-type": "application/wasm", "accept-ranges": "bytes", "content-length": body.length - from };
+  if (range) head["content-range"] = `bytes ${from}-${body.length - 1}/${body.length}`;
+  r.writeHead(range ? 206 : 200, head);
+  // (once: the first download stops after 2 MB; always: each stops 3 MB in; dead: each at once,
+  // until drops.how is "" again)
+  const cut = how === "once" ? (drops.requests.length === 1 ? 2e6 : Infinity) : how === "always" ? 3e6 : drops.how === "dead" ? 0 : Infinity;
+  if (cut >= body.length - from) { r.end(body.subarray(from)); return; }
+  r.write(body.subarray(from, from + cut), () => r.socket.destroy());
+};
 const server = createServer((q, r) => {
   let path = decodeURIComponent(new URL(q.url, "http://x").pathname);
+  const drop = /^\/drop\/(\w+)(\/.*)$/.exec(path);
+  if (drop && drop[2].endsWith(".wasm")) { dropped(q, r, drop[1], join(tmp, "split", basename(drop[2]))); return; }
+  if (drop) path = "/split/" + basename(drop[2]);
   const iso = path.startsWith("/iso/");
   if (iso) path = path.slice(4);
   const f = join(tmp, path);
@@ -210,8 +234,8 @@ async function browse(url, work, more = "") {
     const t1 = Date.now();
     let first = null;
     while (Date.now() - t1 < 60000) {
-      first = await ev("[window.__ttf, (document.getElementById('log') || {}).textContent || '']");
-      if (first && (first[0] || /error/.test(first[1]))) break;
+      first = await ev("[window.__ttf, (document.getElementById('log') || {}).textContent || '', !!window.__stop]");
+      if (first && (first[0] || /error/.test(first[1]) || first[2])) break;
       await sleep(50);
     }
     const r = await work({ send, ev, ttf: first ? first[0] : 0, log: first ? first[1] : "" });
@@ -241,6 +265,49 @@ await browse(http + "/split/big.html", async (c) => {
 });
 await browse("file://" + join(tmp, "split", "big.html"), async (c) => {
   expect("--wasm-file: a page opened from disk says what to do instead", /without --wasm-file/.test(c.log), c.log.slice(0, 120));
+});
+// (a dropped connection: tried again, from where it stopped from the third try on; given up after
+// 6 tries that bring nothing, the page's own overlay may say so and offer retry(); a 404 is not
+// tried again)
+const size = wasmFile ? wasmFile.length : 0;
+drops.requests = [];
+await browse(http + "/drop/once/big.html", async (c) => {
+  expect("--wasm-file: a download cut off is tried again", c.ttf > 0 && drops.requests.length === 2, `${drops.requests.length} requests, ` + (c.ttf ? `first frame at ${c.ttf.toFixed(0)} ms` : "no frame: " + c.log.slice(0, 300)));
+});
+drops.requests = [];
+await browse(http + "/drop/always/big.html", async (c) => {
+  const r = drops.requests, resumed = r.slice(2).every((from, i) => from > (i ? r[i + 1] : -1));
+  expect("--wasm-file: one cut off again and again goes on from where it stopped", c.ttf > 0 && r[0] === 0 && r[1] === 0 && resumed && r.length === 2 + Math.ceil(size / 3e6),
+    `requests from ${r.map((x) => (x / 1e6).toFixed(1) + " MB").join(", ")}; ` + (c.ttf ? `first frame at ${c.ttf.toFixed(0)} ms` : "no frame: " + c.log.slice(0, 300)));
+});
+drops.requests = [];
+drops.how = "dead";
+const overlay = `addEventListener("sloppy:error", (e) => { e.preventDefault(); window.__stop = e.detail; window.__retry = e.retry; });
+  addEventListener("sloppy:loading", (e) => { (window.__states = window.__states || []).push(e.detail.state); });`;
+await browse(http + "/drop/dead/big.html", async (c) => {
+  const stop = await c.ev("window.__stop || ''"), shown = await c.ev("document.getElementById('log').textContent");
+  expect("--wasm-file: a download that never comes is given up after 6 tries, the error the page's own to show", /could not download big\.wasm: the connection kept failing/.test(stop) && drops.requests.length === 6 && shown === "" && (await c.ev("window.__states.join()")) === "retrying,retrying,retrying,retrying,retrying",
+    `${drops.requests.length} requests, ${(await c.ev("window.__states.join()"))}; #log "${shown.slice(0, 200)}"; ${stop.slice(0, 120)}`);
+  drops.how = "";
+  await c.ev("window.__retry()");
+  let ttf = 0;
+  for (let t = 0; t < 200 && !ttf; t++) { await sleep(100); ttf = await c.ev("window.__ttf"); }
+  expect("--wasm-file: and its retry() loads it once the connection is back", ttf > 0, ttf ? `first frame at ${ttf.toFixed(0)} ms` : "no frame");
+}, overlay);
+drops.requests = [];
+drops.how = "dead";
+await browse(http + "/drop/dead/big.html", async (c) => {
+  const button = await c.ev("!!document.querySelector('#log button')");
+  expect("--wasm-file: without an overlay of the page's own, #log says so and has a button to try again", button && /could not download/.test(c.log), c.log.slice(0, 120));
+  drops.how = "";
+  await c.ev("document.querySelector('#log button').click()");
+  let ttf = 0;
+  for (let t = 0; t < 200 && !ttf; t++) { await sleep(100); ttf = await c.ev("window.__ttf"); }
+  expect("--wasm-file: which loads it once the connection is back", ttf > 0, ttf ? `first frame at ${ttf.toFixed(0)} ms` : "no frame");
+});
+drops.requests = [];
+await browse(http + "/drop/gone/big.html", async (c) => {
+  expect("--wasm-file: a 404 is said at once, not tried again", /404/.test(c.log) && drops.requests.length === 1 && !(await c.ev("!!document.querySelector('#log button')")), `${drops.requests.length} requests; ${c.log.slice(0, 120)}`);
 });
 await browse("file://" + join(tmp, "busy.html"), async (c) => {
   expect("the busy page starts", c.ttf > 0, c.ttf ? `first frame at ${c.ttf.toFixed(0)} ms` : "no frame: " + c.log.slice(0, 300));
