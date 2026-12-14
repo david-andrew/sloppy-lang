@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.47.0
+
 - Web: a `--wasm-file` page rides out a dropped connection. A download that failed was tried once more at once, from the start, so a phone whose connection dropped twice (a tower handoff, a tunnel; Aegean Skies' 41 MB module on 5G) got only "error: AbortError: The operation was aborted." Now a failed download is tried again once the page is visible and online, after a wait growing from 1 to 8 seconds; from the third try on it goes on from the byte it stopped at (a Range request); it gives up after 6 tries in a row that bring no new bytes (30 in all), and at once on a 4xx status (but 408 and 429) or a file that is not a module. "loading…" says when it is waiting or trying again, and `sloppy:loading` events tell a page's own overlay.
 - Web: a page can show errors itself: `preventDefault()` on the `sloppy:error` event keeps `#log` hidden, and when the module could not be downloaded the event's `retry()` loads it again (`#log` has a "try again" button for it). The errors are added to `#log` instead of replacing its text, so the program's output written there before stays.
 
